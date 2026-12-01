@@ -19,7 +19,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Check PR title
-        uses: amannn/action-semantic-pull-request@48f256284bd46cdaab1048c3721360e808335d50 # pin@v6.1.1
+        uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # pin@v6.1.4
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   formatting:
@@ -55,7 +55,7 @@ jobs:
     name: Check spelling
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
-      - uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # pin@v1.51.1
+      - uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # pin@v1.52.2
   shellcheck:
     name: ShellCheck
     runs-on: ubuntu-latest
@@ -69,7 +69,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin@v7.0.1
       - name: Install licensesnip
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # pin@v2.88.0
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # pin@v2.90.11
         with:
           tool: licensesnip@1.7.0
       - run: licensesnip check

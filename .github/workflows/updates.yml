@@ -25,7 +25,7 @@ jobs:
             --repo https://github.com/google/yamlfmt \
             --repo https://github.com/crate-ci/typos
       - run: pre-commit run --all-files
-      - uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # pin@v8.1.1
+      - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # pin@v8.1.3
         if: ${{ success() }}
         id: pr
         with:
@@ -39,7 +39,7 @@ jobs:
         run: gh pr merge --auto --rebase "${{ steps.pr.outputs.pull-request-number }}"
         env:
           GH_TOKEN: ${{ secrets.AUTOMERGE_PAT }}
-      - uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # pin@v8.1.1
+      - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # pin@v8.1.3
         if: ${{ failure() }}
         with:
           token: ${{ secrets.AUTOMERGE_PAT }}
