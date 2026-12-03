@@ -459,7 +459,7 @@ mod tests {
 
     use dag::{
         authority::Authority,
-        block::Block,
+        block::{Block, BlockReference},
         consensus::{DirectCommitPath, IndirectCommitPath, LeaderStatus},
         crypto::BlockDigest,
         data::Data,
@@ -933,6 +933,109 @@ mod tests {
             LeaderStatus::IndirectCommit(block, path) => {
                 assert_eq!(block.author(), leader);
                 assert_eq!(block.reference().digest, twin_a_digest);
+                assert_eq!(path, IndirectCommitPath::Certificate);
+            }
+            other => panic!("expected IndirectCommit, got {other:?}"),
+        }
+    }
+
+    /// With an equivocating leader, the indirect rule counts only the votes inside the anchor's
+    /// history. Each twin gathers three votes in the whole DAG, which meets `anchor_link_size`,
+    /// but the anchor reaches the votes of three authorities for one twin and of two for the
+    /// other. The partly reached twin has the smaller digest, so counting votes outside the
+    /// anchor's history would make both twins qualify and select it instead.
+    #[test]
+    fn decide_leader_from_anchor_counts_only_votes_inside_anchor_history() {
+        let committee = committee(6);
+        let mut storage = Storage::new_for_test(&committee);
+
+        // Round 1: fully connected layer over genesis.
+        let round_1 = build_dag(&committee, &mut storage, None, 1);
+
+        // Round 2 (leader round): the leader equivocates with two twins carrying distinct
+        // digests; the other authorities propose normal blocks.
+        let leader = Authority::from(5u64);
+        let normal_round_2 = build_dag_layer(
+            (0..5u64)
+                .map(|authority| (Authority::from(authority), round_1.clone()))
+                .collect(),
+            &mut storage,
+        );
+        let inside_digest = BlockDigest::from([2u8; 32]);
+        let outside_digest = BlockDigest::from([1u8; 32]);
+        let inside_twin = insert_test_block(
+            Block::new_for_test(leader, 2, round_1.clone()).with_digest(inside_digest),
+            &mut storage,
+        );
+        let outside_twin = insert_test_block(
+            Block::new_for_test(leader, 2, round_1).with_digest(outside_digest),
+            &mut storage,
+        );
+
+        // Round 3 (decision round, which coincides with the voting round at
+        // `wave_length == 2`): authorities 0, 1, 2 vote for the inside twin; 3, 4, 5 vote for
+        // the outside twin.
+        let mut parents_inside = normal_round_2.clone();
+        parents_inside.push(inside_twin);
+        let mut parents_outside = normal_round_2;
+        parents_outside.push(outside_twin);
+        let round_3 = build_dag_layer(
+            (0..6u64)
+                .map(|authority| {
+                    let parents = if authority < 3 {
+                        parents_inside.clone()
+                    } else {
+                        parents_outside.clone()
+                    };
+                    (Authority::from(authority), parents)
+                })
+                .collect(),
+            &mut storage,
+        );
+
+        // Round 4 (anchor round): the anchor references the round-3 blocks of authorities 0 to 4
+        // (a quorum of five), so it reaches the votes of authorities 0, 1, 2 for the inside twin
+        // but only those of authorities 3, 4 for the outside twin.
+        let anchor_reference =
+            build_dag_layer(vec![(leader, round_3[..5].to_vec())], &mut storage)[0];
+        let anchor = storage.block_reader().get_block(anchor_reference).unwrap();
+
+        let protocol = Protocol::blue_bottle_partially_synchronous(
+            committee.total_stake(),
+            NonZeroUsize::new(1).unwrap(),
+        );
+        let committer = BaseCommitter::new(
+            committee.clone(),
+            storage.block_reader().clone(),
+            LeaderElector::new(committee.len(), LeaderElection::RoundRobin),
+            &protocol,
+            0,
+            0,
+        );
+
+        // Votes for each twin in the whole DAG, and among those the ones the anchor reaches.
+        let round_3_blocks = storage.block_reader().get_blocks_by_round(3);
+        let count_votes = |twin: BlockReference, inside_anchor_only: bool| {
+            let twin = storage.block_reader().get_block(twin).unwrap();
+            round_3_blocks
+                .iter()
+                .filter(|block| committer.is_vote(block, &twin))
+                .filter(|block| {
+                    !inside_anchor_only || storage.block_reader().linked(&anchor, block)
+                })
+                .count()
+        };
+        assert_eq!(protocol.anchor_link_size, 3);
+        assert_eq!(count_votes(inside_twin, false), 3);
+        assert_eq!(count_votes(inside_twin, true), 3);
+        assert_eq!(count_votes(outside_twin, false), 3);
+        assert_eq!(count_votes(outside_twin, true), 2);
+
+        match committer.decide_leader_from_anchor(&anchor, leader, 2) {
+            LeaderStatus::IndirectCommit(block, path) => {
+                assert_eq!(block.author(), leader);
+                assert_eq!(block.reference().digest, inside_digest);
+                assert_ne!(block.reference().digest, outside_digest);
                 assert_eq!(path, IndirectCommitPath::Certificate);
             }
             other => panic!("expected IndirectCommit, got {other:?}"),
