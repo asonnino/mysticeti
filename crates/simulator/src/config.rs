@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::latency::{ExponentialJitter, LatencyModel};
 use crate::loss::LossConfig;
+use crate::tcp::TcpConfig;
 use crate::uplink::UplinkConfig;
 use dag::config::ImportExport;
 use replica::config::{LoadGeneratorConfig, ReplicaParameters};
@@ -92,6 +93,10 @@ pub struct SimulationConfig {
     /// when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loss: Option<LossConfig>,
+    /// Every link a TCP-like byte stream (see [`crate::tcp`]): lost packets are sent again and
+    /// hold back what follows them. Unset, links carry messages as `loss` says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<TcpConfig>,
     /// Nodes that crash during the run, and restart from their WAL if `restart_after_secs`
     /// is set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -116,6 +121,7 @@ impl Default for SimulationConfig {
             uplink: None,
             downlink: None,
             loss: None,
+            tcp: None,
             crashes: Vec::new(),
         }
     }

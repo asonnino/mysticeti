@@ -15,6 +15,7 @@ use super::equivocator::Equivocator;
 use super::executor::Sleep;
 use super::latency::{ExponentialJitter, LatencyModel, LinkLatency};
 use super::loss::{LinkLoss, Loss, LossConfig};
+use super::tcp::{self, TcpConfig};
 use super::uplink::{DownlinkConfig, Uplink, UplinkConfig};
 use consensus::leader::LeaderElection;
 use dag::committee::Committee;
@@ -52,6 +53,17 @@ fn message_bytes(message: &NetworkMessage) -> u64 {
             .map(|s| s.wire_bytes() as u64 + report_bytes(stamp))
             .sum(),
         _ => bincode::serialized_size(message).unwrap_or(0),
+    }
+}
+
+/// The encoded size of a message in a byte stream: a block whole, any other message as over
+/// datagrams.
+fn stream_bytes(message: &NetworkMessage) -> u64 {
+    match message {
+        NetworkMessage::Block(block, stamp) => {
+            block.serialized_bytes().len() as u64 + report_bytes(stamp)
+        }
+        other => message_bytes(other),
     }
 }
 
@@ -127,6 +139,8 @@ pub struct SimulatedNetwork {
     loss: Option<Arc<Loss>>,
     latency: LatencyModel,
     jitter: Option<ExponentialJitter>,
+    /// Every link a TCP-like byte stream instead (see [`tcp`]).
+    tcp: Option<TcpConfig>,
     equivocators: HashMap<usize, Arc<Equivocator>>,
 }
 
@@ -156,6 +170,7 @@ impl SimulatedNetwork {
                 loss: None,
                 latency,
                 jitter: None,
+                tcp: None,
                 equivocators: HashMap::new(),
             },
             networks,
@@ -216,6 +231,12 @@ impl SimulatedNetwork {
         self
     }
 
+    /// Make every link a TCP-like byte stream of `config` (see [`tcp`]).
+    pub fn with_tcp(mut self, config: Option<TcpConfig>) -> Self {
+        self.tcp = config;
+        self
+    }
+
     pub async fn connect_all(&self) {
         for a in 0..self.senders.len() {
             for b in a + 1..self.senders.len() {
@@ -253,23 +274,8 @@ impl SimulatedNetwork {
 
     pub async fn connect(&self, a: usize, b: usize) {
         // `a_receiver` is what `a` hears, i.e. the `b -> a` direction.
-        let link = |from, to| self.latency.link(from, to).with_jitter(self.jitter);
-        let (a_sender, a_receiver) = Self::latency_channel(
-            link(b, a),
-            self.uplinks[b].clone(),
-            self.downlinks[a].clone(),
-            self.link_loss(b, a),
-            message_bytes,
-            Some(BLOCK_FRAGMENTS),
-        );
-        let (b_sender, b_receiver) = Self::latency_channel(
-            link(a, b),
-            self.uplinks[a].clone(),
-            self.downlinks[b].clone(),
-            self.link_loss(a, b),
-            message_bytes,
-            Some(BLOCK_FRAGMENTS),
-        );
+        let (a_sender, a_receiver) = self.channel(b, a);
+        let (b_sender, b_receiver) = self.channel(a, b);
         let (a_inbound, b_inbound) = (a_sender.clone(), b_sender.clone());
         let a_connection = Connection {
             peer_id: b,
@@ -285,6 +291,30 @@ impl SimulatedNetwork {
         let b = &self.senders[b];
         a.send(a_connection).await.ok();
         b.send(b_connection).await.ok();
+    }
+
+    /// The `from -> to` direction of a link: a TCP-like stream, or a latency channel.
+    fn channel(
+        &self,
+        from: usize,
+        to: usize,
+    ) -> (mpsc::Sender<NetworkMessage>, mpsc::Receiver<NetworkMessage>) {
+        let link = self.latency.link(from, to).with_jitter(self.jitter);
+        let (uplink, downlink) = (self.uplinks[from].clone(), self.downlinks[to].clone());
+        let loss = self.link_loss(from, to);
+        match &self.tcp {
+            Some(config) => {
+                tcp::channel(config.clone(), link, uplink, downlink, loss, stream_bytes)
+            }
+            None => Self::latency_channel(
+                link,
+                uplink,
+                downlink,
+                loss,
+                message_bytes,
+                Some(BLOCK_FRAGMENTS),
+            ),
+        }
     }
 
     /// The loss of the `from -> to` direction of a link.

@@ -111,6 +111,13 @@ impl Uplink {
         (message_bytes + LENGTH_FRAME).div_ceil(payload)
     }
 
+    /// The largest payload of one packet.
+    pub fn packet_payload(&self) -> u64 {
+        self.config
+            .as_ref()
+            .map_or(defaults::packet_payload(), |config| config.packet_payload)
+    }
+
     /// A message encoded in `message_bytes` reaches this downlink at `now`; the time its last
     /// packet has been received. With `drop_when_full`, a message that finds the buffer full is
     /// dropped (`None`).

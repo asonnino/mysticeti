@@ -11,6 +11,7 @@ pub mod latency;
 pub mod loss;
 pub mod network;
 pub mod runner;
+pub mod tcp;
 pub mod tracing;
 pub mod uplink;
 
@@ -22,5 +23,6 @@ pub use latency::{ExponentialJitter, Geography, LatencyError, LatencyModel, Unif
 pub use loss::{BurstScope, Bursts, DelayStep, LossConfig, LossStep, NodeLoss};
 pub use network::SimulatedNetwork;
 pub use runner::SimulationRunner;
+pub use tcp::TcpConfig;
 pub use tracing::SimulatorTracing;
 pub use uplink::{DownlinkConfig, UplinkConfig};
