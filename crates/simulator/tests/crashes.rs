@@ -3,7 +3,10 @@
 
 //! Nodes that crash during a run, and restart from their WAL.
 
-use dag::{authority::Authority, events::Event};
+use std::num::NonZeroUsize;
+
+use consensus::protocol::ConsensusProtocol;
+use dag::{authority::Authority, config::Design, events::Event};
 use replica::result::{Outcome, RunResult};
 use simulator::{NetworkTopology, SimulationConfig, SimulationRunner, config::Crash};
 
@@ -169,4 +172,52 @@ fn streaming_the_backlog_speeds_up_the_catch_up() {
         "caught up {} ms after the restart with the backlog streamed, {stock:?} ns without",
         backlog / 1_000_000,
     );
+}
+
+#[test]
+fn a_sparse_kpartial_node_restarts_from_its_wal() {
+    for protocol in [
+        ConsensusProtocol::Mysticeti {
+            leader_count: NonZeroUsize::new(1).unwrap(),
+        },
+        ConsensusProtocol::BlueBottlePartiallySynchronous {
+            leader_count: NonZeroUsize::new(1).unwrap(),
+        },
+    ] {
+        let mut config = SimulationConfig {
+            committee_size: 10,
+            duration_secs: 20,
+            record_events: true,
+            crashes: vec![Crash {
+                node: 1,
+                at_secs: 5.0,
+                restart_after_secs: Some(5.0),
+            }],
+            ..Default::default()
+        };
+        config.replica_parameters.consensus = protocol.clone();
+        config.replica_parameters.dag.design = Design::Kpartial {
+            depth: 1000,
+            sparse: true,
+        };
+        config.replica_parameters.dag.sync.stream_backlog = true;
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass, "{protocol:?}");
+        let blocks = built(&result, 1);
+        let (last_round, _) = *blocks.last().expect("it built");
+        let (others_last, _) = *built(&result, 0).last().expect("node 0 built");
+        assert!(
+            last_round + 3 >= others_last,
+            "{protocol:?}: the restarted node reached round {last_round}, the others {others_last}"
+        );
+        let commits: Vec<usize> = result
+            .storages
+            .iter()
+            .map(|storage| storage.iter_commits().count())
+            .collect();
+        assert!(
+            commits[1] + 3 >= commits[0],
+            "{protocol:?}: commits {commits:?}"
+        );
+    }
 }

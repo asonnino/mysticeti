@@ -209,12 +209,18 @@ impl BaseCommitter {
     }
 
     /// Check whether the specified decision-round block references a certificate for
-    /// `leader_block` (the vote-and-certify pattern).
+    /// `leader_block` (the vote-and-certify pattern), or claims it is certified (the
+    /// three-round row of the K-partial sparse design, whose sparse blocks reference only the
+    /// leaders below them).
     fn carries_certificate(
         &self,
         decision_block: &Data<Block>,
         leader_block: &Data<Block>,
     ) -> bool {
+        if decision_block.claims().contains(leader_block.reference()) {
+            tracing::trace!("[{self}] {decision_block:?} claims {leader_block:?}");
+            return true;
+        }
         let votes = decision_block.includes().iter().map(|reference| {
             self.block_reader
                 .get_block(*reference)
@@ -650,6 +656,38 @@ mod tests {
             .unwrap();
 
         assert!(committer.carries_certificate(&certificate_candidate, &leader_block));
+    }
+
+    /// A decision-round block that claims the leader carries a certificate for it, whatever
+    /// it references.
+    #[test]
+    fn a_claim_carries_a_certificate() {
+        let committee = committee(4);
+        let mut storage = Storage::new_for_test(&committee);
+        build_dag(&committee, &mut storage, None, 4);
+        let committer =
+            BaseCommitter::new_for_test(&committee, storage.block_reader().clone(), 3, 0);
+        let reader = storage.block_reader();
+        let leader_block = reader
+            .get_blocks_at_authority_round(Authority::from(0u64), 3)
+            .into_iter()
+            .next()
+            .unwrap();
+        // A block of round 5 on its author's own block of round 4 alone: one vote, short of the
+        // certificate quorum.
+        let own = *reader
+            .get_blocks_at_authority_round(Authority::from(1u64), 4)
+            .into_iter()
+            .next()
+            .unwrap()
+            .reference();
+        let bare = Data::new(Block::new_for_test(Authority::from(1u64), 5, vec![own]));
+        assert!(!committer.carries_certificate(&bare, &leader_block));
+        let claiming = Data::new(
+            Block::new_for_test(Authority::from(1u64), 5, vec![own])
+                .with_claims(vec![*leader_block.reference()]),
+        );
+        assert!(committer.carries_certificate(&claiming, &leader_block));
     }
 
     /// `enough_leader_blame` is `true` when every non-leader voter omits the leader.

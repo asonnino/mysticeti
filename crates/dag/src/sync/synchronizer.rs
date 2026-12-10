@@ -59,10 +59,14 @@ pub struct BlockDisseminator<C: Ctx, D: DagConsensus> {
 }
 
 /// The queue of a peer's requests, and the task that answers them.
-type Responder<C> = (
-    mpsc::Sender<Vec<BlockReference>>,
-    <C as Ctx>::JoinHandle<Option<()>>,
-);
+type Responder<C> = (mpsc::Sender<Request>, <C as Ctx>::JoinHandle<Option<()>>);
+
+/// A peer's request: for blocks, or for the votes for claimed blocks.
+#[derive(Debug)]
+pub enum Request {
+    Blocks(Vec<BlockReference>),
+    Votes(Vec<BlockReference>),
+}
 
 /// Most requests from one peer queued for an answer; a request beyond them is dropped, and the
 /// peer asks again.
@@ -107,11 +111,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
     /// connection keeps reading while the answers wait for room on the link. Two replicas that
     /// each waited to answer the other, with both links full, would stop reading for good.
     /// `None` once the responder has stopped.
-    pub fn request_blocks(
-        &mut self,
-        peer: Authority,
-        references: Vec<BlockReference>,
-    ) -> Option<()> {
+    pub fn request_blocks(&mut self, peer: Authority, request: Request) -> Option<()> {
         let (requests, _) = self.responder.get_or_insert_with(|| {
             let (sender, receiver) = mpsc::channel(QUEUED_REQUESTS);
             let handle = C::spawn(Self::respond(
@@ -123,7 +123,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             ));
             (sender, handle)
         });
-        match requests.try_send(references) {
+        match requests.try_send(request) {
             Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Some(()),
             Err(mpsc::error::TrySendError::Closed(_)) => None,
         }
@@ -135,9 +135,24 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
         inner: Arc<NetworkSyncerInner<C, D>>,
         metrics: Arc<Metrics>,
         peer: Authority,
-        mut requests: mpsc::Receiver<Vec<BlockReference>>,
+        mut requests: mpsc::Receiver<Request>,
     ) -> Option<()> {
-        while let Some(references) = requests.recv().await {
+        while let Some(request) = requests.recv().await {
+            let references = match request {
+                Request::Blocks(references) => references,
+                Request::Votes(claimed) => {
+                    for claimed in claimed {
+                        for vote in inner.block_reader.get_blocks_by_round(claimed.round + 1) {
+                            if vote.includes().contains(&claimed) {
+                                let message = NetworkMessage::Block(vote, C::timestamp_utc());
+                                metrics.observe_message_sent(MessageKind::Response, &message);
+                                sender.send(message).await.ok()?
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
             let mut missing = Vec::new();
             for reference in references {
                 let stored_block = inner.block_reader.get_block(reference);
@@ -299,13 +314,31 @@ struct BlockFetcherWorker<C: Ctx, D: DagConsensus> {
     metrics: Arc<Metrics>,
     missing: HashMap<BlockReference, Duration>,
     enable: bool,
-    /// The blocks the pull is after, when the sync parameters configure one.
-    pulls: HashMap<BlockReference, Pull>,
+    /// The blocks, and the votes for claimed blocks, the pull is after, when the sync
+    /// parameters configure one.
+    pulls: HashMap<Want, Pull>,
     /// The pull's congestion control, when it is adaptive.
     control: Option<PullControl>,
 }
 
-/// One block the pull is after.
+/// What the pull is after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Want {
+    /// A block referenced but not held.
+    Block(BlockReference),
+    /// The votes for a claimed block, from a quorum.
+    Votes(BlockReference),
+}
+
+impl Want {
+    fn reference(&self) -> BlockReference {
+        match self {
+            Self::Block(reference) | Self::Votes(reference) => *reference,
+        }
+    }
+}
+
+/// One block, or the votes for one, the pull is after.
 struct Pull {
     /// The requests sent for it so far.
     tries: u32,
@@ -389,10 +422,21 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
         };
         let now = C::timestamp_utc();
         let state = self.inner.syncer.pull_state().await;
-        let missing: HashSet<BlockReference> = state.missing.iter().map(|(r, _)| *r).collect();
+        let wants: Vec<(Want, Vec<Authority>)> = state
+            .missing
+            .into_iter()
+            .map(|(reference, holders)| (Want::Block(reference), holders))
+            .chain(
+                state
+                    .unbacked
+                    .into_iter()
+                    .map(|(claimed, claimers)| (Want::Votes(claimed), claimers)),
+            )
+            .collect();
+        let wanted: HashSet<Want> = wants.iter().map(|(want, _)| *want).collect();
         let control = &mut self.control;
-        self.pulls.retain(|reference, entry| {
-            let wanted = missing.contains(reference);
+        self.pulls.retain(|want, entry| {
+            let wanted = wanted.contains(want);
             if !wanted
                 && entry.tries > 0
                 && let Some(control) = control.as_mut()
@@ -417,16 +461,17 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                 .count();
             control.window().saturating_sub(in_flight)
         });
-        let mut requests: BTreeMap<Authority, Vec<BlockReference>> = BTreeMap::new();
-        for (reference, holders) in state.missing {
+        let mut requests: BTreeMap<Authority, Vec<Want>> = BTreeMap::new();
+        for (want, holders) in wants {
+            let reference = want.reference();
             if pull
                 .depth
                 .is_some_and(|depth| reference.round + depth < state.lowest_undecided)
             {
-                self.pulls.remove(&reference);
+                self.pulls.remove(&want);
                 continue;
             }
-            let entry = self.pulls.entry(reference).or_insert(Pull {
+            let entry = self.pulls.entry(want).or_insert(Pull {
                 tries: 0,
                 next_at: now + timer,
                 sent_at: now,
@@ -452,25 +497,35 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             if let Some(budget) = budget.as_mut() {
                 *budget -= 1;
             }
-            requests.entry(peer).or_default().push(reference);
+            requests.entry(peer).or_default().push(want);
         }
         // Only a request sent counts as a try: one that finds the peer's queue full is due
         // again at the next tick.
-        for (peer, references) in requests {
+        for (peer, wants) in requests {
             let Some(sender) = self.senders.get(&peer) else {
                 continue;
             };
-            for chunk in references.chunks(net_sync::MAXIMUM_BLOCK_REQUEST) {
+            let (blocks, votes): (Vec<Want>, Vec<Want>) = wants
+                .into_iter()
+                .partition(|want| matches!(want, Want::Block(_)));
+            let chunks = blocks
+                .chunks(net_sync::MAXIMUM_BLOCK_REQUEST)
+                .chain(votes.chunks(net_sync::MAXIMUM_BLOCK_REQUEST));
+            for chunk in chunks {
                 let Ok(permit) = sender.try_reserve() else {
                     break;
                 };
-                let message = NetworkMessage::RequestBlocks(chunk.to_vec());
+                let references: Vec<BlockReference> = chunk.iter().map(Want::reference).collect();
+                let message = match chunk[0] {
+                    Want::Block(_) => NetworkMessage::RequestBlocks(references),
+                    Want::Votes(_) => NetworkMessage::RequestVotes(references),
+                };
                 self.metrics
                     .observe_message_sent(MessageKind::Request, &message);
                 permit.send(message);
                 self.metrics.inc_block_sync_requests_sent(peer);
-                for reference in chunk {
-                    let entry = self.pulls.get_mut(reference).expect("requested");
+                for want in chunk {
+                    let entry = self.pulls.get_mut(want).expect("requested");
                     entry.tries += 1;
                     entry.sent_at = now;
                     entry.next_at = now

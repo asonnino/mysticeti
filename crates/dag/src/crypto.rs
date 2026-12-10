@@ -97,6 +97,7 @@ impl CryptoEngine {
         authority: Authority,
         round: RoundNumber,
         includes: &[BlockReference],
+        claims: &[BlockReference],
         transactions: &[Transaction],
         timestamp_ns: u64,
     ) -> (SignatureBytes, BlockDigest) {
@@ -106,7 +107,14 @@ impl CryptoEngine {
                 BlockDigest::synthetic(round, authority),
             );
         }
-        let content_hash = BlockDigest::new(authority, round, includes, transactions, timestamp_ns);
+        let content_hash = BlockDigest::new(
+            authority,
+            round,
+            includes,
+            claims,
+            transactions,
+            timestamp_ns,
+        );
         let signature = self.signer.sign(content_hash.as_ref());
         let digest = content_hash.with_signature(&signature);
         (signature, digest)
@@ -131,6 +139,7 @@ impl CryptoVerifier {
             block.author(),
             block.round(),
             block.includes(),
+            block.claims(),
             block.transactions(),
             block.timestamp_ns(),
         );

@@ -39,6 +39,9 @@ pub enum NetworkMessage {
     RequestBlocks(Vec<BlockReference>),
     /// Indicate that a requested block is not found.
     BlockNotFound(Vec<BlockReference>),
+    /// Request the blocks one round above each of a few claimed leader blocks that reference it
+    /// (its votes), which back a claim for it (K-partial sparse design).
+    RequestVotes(Vec<BlockReference>),
 }
 
 pub struct Network {

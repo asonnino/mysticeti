@@ -38,9 +38,76 @@ use self::{
 use crate::crypto::{BlockDigest, CryptoEngine, CryptoVerifier, SignatureBytes};
 use crate::{
     authority::Authority,
-    committee::{Committee, Stake},
+    committee::{Committee, Stake, StakeAggregator},
+    config::Design,
     core::threshold_clock::threshold_clock_valid_non_genesis,
 };
+
+/// The shape of a block under the K-partial designs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// References a quorum one round below.
+    Dense,
+    /// References its author's block one round below and, besides it, only leader blocks there.
+    Sparse,
+}
+
+impl Shape {
+    /// The shape under the K-partial designs of a block of `round` by `author` with these
+    /// references and claims; see [`Block::kpartial_shape`].
+    pub fn of(
+        author: Authority,
+        round: RoundNumber,
+        includes: &[BlockReference],
+        claims: &[BlockReference],
+        committee: &Committee,
+        quorum_threshold: Stake,
+    ) -> eyre::Result<Shape> {
+        let Some((own, others)) = includes.split_first() else {
+            bail!("A block references nothing");
+        };
+        ensure!(
+            own.authority == author,
+            "The first reference {own:?} is not the author's own block"
+        );
+        let mut authors = std::collections::HashSet::new();
+        let mut below = StakeAggregator::new(quorum_threshold);
+        let mut quorum = own.round + 1 == round && below.add(author, committee);
+        for include in others {
+            ensure!(
+                include.authority != author,
+                "A second reference {include:?} to the author's own blocks"
+            );
+            ensure!(
+                include.round + 1 == round,
+                "Reference {include:?} is not one round below {round}"
+            );
+            ensure!(
+                authors.insert(include.authority),
+                "Two references to blocks of {}",
+                include.authority
+            );
+            quorum |= below.add(include.authority, committee);
+        }
+        let mut slots = std::collections::HashSet::new();
+        for claim in claims {
+            ensure!(claim.round < round, "Claim {claim:?} is not below {round}");
+            ensure!(
+                slots.insert((claim.authority, claim.round)),
+                "Two claims for the slot of {claim:?}"
+            );
+        }
+        if quorum {
+            Ok(Shape::Dense)
+        } else {
+            ensure!(
+                own.round + 1 == round && !others.is_empty(),
+                "Neither a quorum one round below nor the author's own block and another"
+            );
+            Ok(Shape::Sparse)
+        }
+    }
+}
 
 /// Round number within the DAG (0 = genesis).
 pub type RoundNumber = u64;
@@ -62,6 +129,10 @@ pub struct Block {
     /// References to blocks from earlier rounds. Order matters: when two blocks from the same
     /// `(authority, round)` are included, the first reference is the one this block votes for.
     includes: Vec<BlockReference>,
+
+    /// The leader blocks this block claims are certified (K-partial sparse design): each has
+    /// votes from a quorum one round above it. Empty under the stock design.
+    claims: Vec<BlockReference>,
 
     /// Transactions batched into this block.
     transactions: Vec<Transaction>,
@@ -85,6 +156,7 @@ impl Block {
                 digest: BlockDigest::synthetic(GENESIS_ROUND, authority),
             },
             includes: vec![],
+            claims: vec![],
             transactions: vec![],
             timestamp_ns: 0,
             signature: SignatureBytes::dummy(),
@@ -96,12 +168,19 @@ impl Block {
         authority: Authority,
         round: RoundNumber,
         includes: Vec<BlockReference>,
+        claims: Vec<BlockReference>,
         transactions: Vec<Transaction>,
         timestamp_ns: u64,
         crypto: &CryptoEngine,
     ) -> Self {
-        let (signature, digest) =
-            crypto.sign(authority, round, &includes, &transactions, timestamp_ns);
+        let (signature, digest) = crypto.sign(
+            authority,
+            round,
+            &includes,
+            &claims,
+            &transactions,
+            timestamp_ns,
+        );
         let reference = BlockReference {
             authority,
             round,
@@ -110,6 +189,7 @@ impl Block {
         Self {
             reference,
             includes,
+            claims,
             transactions,
             timestamp_ns,
             signature,
@@ -131,10 +211,18 @@ impl Block {
                 digest: BlockDigest::synthetic(round, authority),
             },
             includes,
+            claims: vec![],
             transactions: vec![],
             timestamp_ns: 0,
             signature: SignatureBytes::dummy(),
         }
+    }
+
+    /// Set the claims of a test block.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_claims(mut self, claims: Vec<BlockReference>) -> Self {
+        self.claims = claims;
+        self
     }
 
     /// Override the digest of a test block. The synthetic digest of
@@ -153,6 +241,7 @@ impl Block {
         committee: &Committee,
         quorum_threshold: Stake,
         crypto: &CryptoVerifier,
+        design: Design,
     ) -> eyre::Result<()> {
         let round = self.round();
 
@@ -185,13 +274,42 @@ impl Block {
             );
         }
 
-        // 5. Verify the threshold clock: the block must include a quorum from the previous round.
-        ensure!(
-            threshold_clock_valid_non_genesis(self, committee, quorum_threshold),
-            "Threshold clock is not valid"
-        );
+        // 5. Verify the shape: under the stock design, the threshold clock (a quorum from the
+        // previous round); under the K-partial designs, `SValid` as far as it does not depend on
+        // the leader schedule (which `Core` checks).
+        match design {
+            Design::Stock => {
+                ensure!(self.claims.is_empty(), "Claims under the stock design");
+                ensure!(
+                    threshold_clock_valid_non_genesis(self, committee, quorum_threshold),
+                    "Threshold clock is not valid"
+                );
+            }
+            Design::Kpartial { .. } => {
+                self.kpartial_shape(committee, quorum_threshold)?;
+            }
+        }
 
         Ok(())
+    }
+
+    /// The shape of the block under the K-partial designs, or why it has none: the author's
+    /// latest block first; references to other authors one round below, at most one each; and
+    /// either a quorum one round below (dense) or the author's own block one round below and at
+    /// least one other (sparse). Claims lie below the block, at most one per slot.
+    pub fn kpartial_shape(
+        &self,
+        committee: &Committee,
+        quorum_threshold: Stake,
+    ) -> eyre::Result<Shape> {
+        Shape::of(
+            self.author(),
+            self.round(),
+            &self.includes,
+            &self.claims,
+            committee,
+            quorum_threshold,
+        )
     }
 
     /// The block's unique reference `(authority, round, digest)`.
@@ -202,6 +320,11 @@ impl Block {
     /// Blocks from earlier rounds that this block references.
     pub fn includes(&self) -> &Vec<BlockReference> {
         &self.includes
+    }
+
+    /// The leader blocks this block claims are certified.
+    pub fn claims(&self) -> &[BlockReference] {
+        &self.claims
     }
 
     /// The transactions batched into this block.
@@ -326,13 +449,140 @@ pub(crate) mod test {
         digest[BLOCK_DIGEST_SIZE - 1] = 1;
         let twin = Block::new_for_test(Authority::new(0), 1, includes)
             .with_digest(BlockDigest::from(digest));
-        twin.verify(&committee, 3, &CryptoEngine::simulated().verifier())
-            .expect("the simulated verifier trusts the claimed digest");
+        twin.verify(
+            &committee,
+            3,
+            &CryptoEngine::simulated().verifier(),
+            Design::Stock,
+        )
+        .expect("the simulated verifier trusts the claimed digest");
         assert!(
-            twin.verify(&committee, 3, &CryptoEngine::disabled().verifier())
-                .is_err(),
+            twin.verify(
+                &committee,
+                3,
+                &CryptoEngine::disabled().verifier(),
+                Design::Stock
+            )
+            .is_err(),
             "the disabled verifier pins blocks to the synthetic digest"
         );
+    }
+
+    const KPARTIAL: Design = Design::Kpartial {
+        depth: 6,
+        sparse: true,
+    };
+
+    #[test]
+    fn the_digest_and_the_signature_cover_the_claims() {
+        let committee = Committee::new_test(vec![1; 4]);
+        let crypto = CryptoEngine::enabled(crate::crypto::Signer::dummy());
+        let includes: Vec<_> = (0..3).map(|a| BlockReference::new_test(a, 0)).collect();
+        let claims = vec![BlockReference::new_test(1, 0)];
+        let block = |claims| {
+            Block::new(
+                Authority::new(0),
+                1,
+                includes.clone(),
+                claims,
+                vec![],
+                0,
+                &crypto,
+            )
+        };
+        let claiming = block(claims.clone());
+        claiming
+            .verify(&committee, 3, &crypto.verifier(), KPARTIAL)
+            .expect("a signed block with claims verifies");
+        assert_eq!(claiming.claims(), claims.as_slice());
+        // The same block without its claims is another block.
+        assert_ne!(block(vec![]).digest(), claiming.digest());
+        // Claims moved into the references are not the same block either.
+        let moved = Block::new(
+            Authority::new(0),
+            1,
+            [includes.clone(), claims.clone()].concat(),
+            vec![],
+            vec![],
+            0,
+            &crypto,
+        );
+        assert_ne!(moved.digest(), claiming.digest());
+        // Claims changed after signing fail verification.
+        let tampered = claiming.clone().with_claims(vec![]);
+        assert!(
+            tampered
+                .verify(&committee, 3, &crypto.verifier(), KPARTIAL)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn kpartial_shapes() {
+        // Four authorities of stake 1: a quorum is 3. Blocks of author 0 at round 5.
+        let committee = Committee::new_test(vec![1; 4]);
+        let r = BlockReference::new_test;
+        let shape = |includes: Vec<BlockReference>| {
+            Block::new_for_test(Authority::new(0), 5, includes).kpartial_shape(&committee, 3)
+        };
+        // Its own block and two others one round below: a quorum, dense.
+        assert_eq!(
+            shape(vec![r(0, 4), r(1, 4), r(2, 4)]).unwrap(),
+            Shape::Dense
+        );
+        // Its own block and one other: sparse (whether the other leads is Core's check).
+        assert_eq!(shape(vec![r(0, 4), r(1, 4)]).unwrap(), Shape::Sparse);
+        // After a gap in its own chain, only dense.
+        assert_eq!(
+            shape(vec![r(0, 2), r(1, 4), r(2, 4), r(3, 4)]).unwrap(),
+            Shape::Dense
+        );
+        assert!(shape(vec![r(0, 2), r(1, 4)]).is_err());
+        // Its own block alone, or not first.
+        assert!(shape(vec![r(0, 4)]).is_err());
+        assert!(shape(vec![r(1, 4), r(0, 4), r(2, 4)]).is_err());
+        // Byzantine shapes: a reference two rounds down; two references to one author; a
+        // second reference to its own blocks.
+        assert!(shape(vec![r(0, 4), r(1, 4), r(2, 3)]).is_err());
+        let twin = BlockReference::new_test(1, 4);
+        let mut other = twin;
+        other.digest = BlockDigest::from([7; BLOCK_DIGEST_SIZE]);
+        assert!(shape(vec![r(0, 4), twin, other]).is_err());
+        assert!(shape(vec![r(0, 4), r(1, 4), r(0, 3)]).is_err());
+        // Claims lie below, one per slot.
+        let claiming = |claims| {
+            Block::new_for_test(Authority::new(0), 5, vec![r(0, 4), r(1, 4), r(2, 4)])
+                .with_claims(claims)
+                .kpartial_shape(&committee, 3)
+        };
+        assert!(claiming(vec![r(1, 3)]).is_ok());
+        assert!(claiming(vec![r(1, 5)]).is_err());
+        assert!(claiming(vec![r(1, 3), r(1, 3)]).is_err());
+    }
+
+    #[test]
+    fn the_stock_design_rejects_claims_and_the_kpartial_design_a_missing_quorum() {
+        let committee = Committee::new_test(vec![1; 4]);
+        let r = BlockReference::new_test;
+        let verifier = CryptoEngine::disabled().verifier();
+        let dense = Block::new_for_test(Authority::new(0), 1, vec![r(0, 0), r(1, 0), r(2, 0)]);
+        dense
+            .verify(&committee, 3, &verifier, Design::Stock)
+            .unwrap();
+        dense.verify(&committee, 3, &verifier, KPARTIAL).unwrap();
+        let claiming = dense.clone().with_claims(vec![r(1, 0)]);
+        assert!(
+            claiming
+                .verify(&committee, 3, &verifier, Design::Stock)
+                .is_err()
+        );
+        let sparse = Block::new_for_test(Authority::new(0), 1, vec![r(0, 0), r(1, 0)]);
+        assert!(
+            sparse
+                .verify(&committee, 3, &verifier, Design::Stock)
+                .is_err()
+        );
+        sparse.verify(&committee, 3, &verifier, KPARTIAL).unwrap();
     }
 
     /// Test utility for building DAGs from a compact string notation.

@@ -19,10 +19,10 @@ use self::{
 };
 use crate::{
     authority::Authority,
-    block::{Block, BlockReference, GENESIS_ROUND, RoundNumber, transaction::Transaction},
+    block::{Block, BlockReference, GENESIS_ROUND, RoundNumber, Shape, transaction::Transaction},
     block_store::{CommitData, OwnBlockData},
     committee::{Committee, Stake, StakeAggregator},
-    config::BuildRule,
+    config::{BuildRule, Design},
     consensus::{CommittedSubDag, DagConsensus, LeaderStatus},
     context::Ctx,
     crypto::{CryptoEngine, CryptoVerifier},
@@ -54,6 +54,7 @@ pub struct Core<C: Ctx, D: DagConsensus> {
     recovered_committed_blocks: Option<HashSet<BlockReference>>,
     committer: D,
     build: BuildRule,
+    design: Design,
 }
 
 /// One voting round watched for the fast commit quorum completing between two own
@@ -86,6 +87,9 @@ pub struct PullState {
     /// Each block referenced but not held, with the authors of the blocks waiting for it, most
     /// recent first: they held it when they built on it.
     pub missing: Vec<(BlockReference, Vec<Authority>)>,
+    /// Each claimed block whose votes are not held from a quorum, with the authors of the held
+    /// blocks that claim it: they held the votes when they claimed it.
+    pub unbacked: Vec<(BlockReference, Vec<Authority>)>,
     /// Whether the node is behind: blocks of `f + 1` other authors lie two rounds or more above
     /// its quorum round, so what it lacks is not in flight.
     pub behind: bool,
@@ -181,6 +185,7 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
             recovered_committed_blocks: Some(committed_blocks),
             committer,
             build: BuildRule::Stock,
+            design: Design::Stock,
         };
 
         if !unprocessed_blocks.is_empty() {
@@ -204,8 +209,15 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
 
     // Note that generally when you update this function you
     // also want to change genesis initialization above
-    pub fn add_blocks(&mut self, blocks: Vec<Data<Block>>) -> Vec<Data<Block>> {
+    pub fn add_blocks(&mut self, mut blocks: Vec<Data<Block>>) -> Vec<Data<Block>> {
         let _timer = self.metrics.utilization_timer("Core::add_blocks");
+        blocks.retain(|block| match self.meets_schedule(block) {
+            Ok(()) => true,
+            Err(reason) => {
+                tracing::warn!("Rejected {}: {reason}", block.reference());
+                false
+            }
+        });
         let processed = self.block_manager.add_blocks(blocks, &mut self.storage);
         let mut result = Vec::with_capacity(processed.len());
         let time_ns = C::timestamp_utc().as_nanos() as u64;
@@ -243,6 +255,21 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         if clock_round <= self.last_proposed() {
             return None;
         }
+        // Under the K-partial designs, build only a valid block: the threshold clock moves up
+        // on one block of a higher round, which under these designs need not bring a quorum of
+        // the round below with it. Wait for more blocks to be admitted instead.
+        let kpartial = (!self.design.is_stock()).then(|| {
+            (
+                self.kpartial_includes(clock_round),
+                self.kpartial_claims(clock_round),
+            )
+        });
+        if let Some((includes, claims)) = &kpartial
+            && let Err(reason) = self.kpartial_valid(self.authority, clock_round, includes, claims)
+        {
+            tracing::debug!("Not building round {clock_round} yet: {reason}");
+            return None;
+        }
 
         let mut includes = vec![];
         let mut statements = vec![];
@@ -259,31 +286,41 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         let mut taken = self.pending.split_off(first_include_index);
         // Split off returns the "tail", what we want is keep the tail in "pending" and get the head
         mem::swap(&mut taken, &mut self.pending);
-        // Compress the references in the block
-        // Iterate through all the include statements in the block,
-        // and make a set of all the references in their includes.
-        let mut references_in_block: HashSet<BlockReference> = HashSet::new();
-        references_in_block.extend(self.last_own_block.block.includes());
-        for (_, statement) in &taken {
-            if let MetaStatement::Include(block_ref) = statement {
-                // for all the includes in the block, add the references in the block to the set
-                if let Some(block) = self.storage.block_reader().get_block(*block_ref) {
-                    references_in_block.extend(block.includes());
-                }
-            }
-        }
-        includes.push(*self.last_own_block.block.reference());
-        for (_, statement) in taken.into_iter() {
-            match statement {
-                MetaStatement::Include(include) => {
-                    if !references_in_block.contains(&include) {
-                        includes.push(include);
+        let mut claims = Vec::new();
+        if self.design.is_stock() {
+            // Compress the references in the block
+            // Iterate through all the include statements in the block,
+            // and make a set of all the references in their includes.
+            let mut references_in_block: HashSet<BlockReference> = HashSet::new();
+            references_in_block.extend(self.last_own_block.block.includes());
+            for (_, statement) in &taken {
+                if let MetaStatement::Include(block_ref) = statement {
+                    // for all the includes in the block, add the references in the block to the set
+                    if let Some(block) = self.storage.block_reader().get_block(*block_ref) {
+                        references_in_block.extend(block.includes());
                     }
                 }
-                MetaStatement::Payload(payload) => {
+            }
+            includes.push(*self.last_own_block.block.reference());
+            for (_, statement) in taken.into_iter() {
+                match statement {
+                    MetaStatement::Include(include) => {
+                        if !references_in_block.contains(&include) {
+                            includes.push(include);
+                        }
+                    }
+                    MetaStatement::Payload(payload) => {
+                        statements.extend(payload);
+                    }
+                }
+            }
+        } else {
+            for (_, statement) in taken {
+                if let MetaStatement::Payload(payload) = statement {
                     statements.extend(payload);
                 }
             }
+            (includes, claims) = kpartial.expect("K-partial");
         }
 
         assert!(!includes.is_empty());
@@ -292,6 +329,7 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
             self.authority,
             clock_round,
             includes,
+            claims,
             statements,
             time_ns,
             &self.crypto,
@@ -317,6 +355,8 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
             node: self.authority,
             block: BlockId::from(block.reference()),
             includes: block.includes().iter().map(BlockId::from).collect(),
+            claims: block.claims().iter().map(BlockId::from).collect(),
+            bytes: block.serialized_bytes().len() as u64,
             time_ns,
         });
         self.threshold_clock
@@ -453,8 +493,27 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
                 && ahead.add(authority, &self.committee)
         });
         let lowest_undecided = self.last_decided.map_or(0, |(round, _)| round) + 1;
+        let mut unbacked: Vec<_> = self
+            .block_manager
+            .unbacked_claims()
+            .into_iter()
+            .map(|(claimed, claimers)| {
+                let mut holders: Vec<Authority> = Vec::new();
+                for claimer in claimers {
+                    if claimer != self.authority && !holders.contains(&claimer) {
+                        holders.push(claimer);
+                        if holders.len() == PULL_HOLDERS {
+                            break;
+                        }
+                    }
+                }
+                (claimed, holders)
+            })
+            .collect();
+        unbacked.sort_by_key(|(reference, _)| (reference.round, reference.authority));
         PullState {
             missing,
+            unbacked,
             behind,
             lowest_undecided,
             quorum_round: clock,
@@ -516,6 +575,153 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
     /// Set when the replica builds before the round timeout.
     pub fn set_build_rule(&mut self, build: BuildRule) {
         self.build = build;
+    }
+
+    /// Set the shape of the DAG, and with it the admission rule.
+    pub fn set_design(&mut self, design: Design) {
+        self.design = design;
+        if let Design::Kpartial { depth, .. } = design {
+            let quorum = self.quorum_threshold();
+            self.block_manager.set_kpartial(depth, quorum);
+        }
+    }
+
+    pub fn design(&self) -> Design {
+        self.design
+    }
+
+    /// The references of a block of `round` under the K-partial designs: the author's latest
+    /// block first, then blocks of other authors one round below, one each. Sparse (only the
+    /// leader blocks of that round) when the design allows it, the author does not lead `round`,
+    /// its latest block lies one round below, and it holds a leader block of every slot there;
+    /// dense (every author it holds there) otherwise.
+    fn kpartial_includes(&self, round: RoundNumber) -> Vec<BlockReference> {
+        let below = round - 1;
+        let own = *self.last_own_block.block.reference();
+        let reader = self.storage.block_reader();
+        // One block per other author one round below: the first held.
+        let mut others: Vec<BlockReference> = Vec::new();
+        for block in reader.get_blocks_by_round(below) {
+            let reference = *block.reference();
+            if reference.authority != self.authority
+                && !others.iter().any(|o| o.authority == reference.authority)
+            {
+                others.push(reference);
+            }
+        }
+        others.sort_by_key(|reference| reference.authority);
+        let leaders: Vec<Authority> = self
+            .committer
+            .get_leaders(below)
+            .map(|leaders| leaders.collect())
+            .unwrap_or_default();
+        let leads_round = self
+            .committer
+            .get_leaders(round)
+            .is_some_and(|mut leaders| leaders.any(|leader| leader == self.authority));
+        let holds_leaders = !leaders.is_empty()
+            && leaders.iter().all(|&leader| {
+                leader == self.authority || others.iter().any(|o| o.authority == leader)
+            });
+        let sparse = matches!(self.design, Design::Kpartial { sparse: true, .. })
+            && below > GENESIS_ROUND
+            && own.round == below
+            && !leads_round
+            && holds_leaders
+            && leaders.iter().any(|&leader| leader != self.authority);
+        if sparse {
+            others.retain(|o| leaders.contains(&o.authority));
+        }
+        let mut includes = vec![own];
+        includes.extend(others);
+        includes
+    }
+
+    /// The claims of a block of `round` under the K-partial designs: every leader block two
+    /// rounds below that the author holds, with votes for it from a quorum one round below.
+    fn kpartial_claims(&self, round: RoundNumber) -> Vec<BlockReference> {
+        let Some(claimed) = round.checked_sub(2).filter(|&r| r > GENESIS_ROUND) else {
+            return Vec::new();
+        };
+        let reader = self.storage.block_reader();
+        let Some(leaders) = self.committer.get_leaders(claimed) else {
+            return Vec::new();
+        };
+        let voters = reader.get_blocks_by_round(claimed + 1);
+        let mut claims = Vec::new();
+        for leader in leaders {
+            for block in reader.get_blocks_at_authority_round(leader, claimed) {
+                let reference = *block.reference();
+                let mut votes = StakeAggregator::new(self.quorum_threshold());
+                if voters.iter().any(|voter| {
+                    voter.includes().contains(&reference)
+                        && votes.add(voter.author(), &self.committee)
+                }) {
+                    claims.push(reference);
+                    break;
+                }
+            }
+        }
+        claims
+    }
+
+    /// Whether `block` meets the rules of `SValid` that read the leader schedule, which
+    /// [`Block::verify`] cannot: under the K-partial designs, a sparse block's references to
+    /// other authors are leader blocks, a leader's block is dense, and every claim names a leader
+    /// block.
+    fn meets_schedule(&self, block: &Block) -> Result<(), String> {
+        if self.design.is_stock() {
+            return Ok(());
+        }
+        self.kpartial_valid(
+            block.author(),
+            block.round(),
+            block.includes(),
+            block.claims(),
+        )
+    }
+
+    /// Whether a block of `round` by `author` with these references and claims meets `SValid`
+    /// under the K-partial designs, the rules that read the leader schedule included.
+    fn kpartial_valid(
+        &self,
+        author: Authority,
+        round: RoundNumber,
+        includes: &[BlockReference],
+        claims: &[BlockReference],
+    ) -> Result<(), String> {
+        let leads = |authority: Authority, round: RoundNumber| {
+            self.committer
+                .get_leaders(round)
+                .is_some_and(|mut leaders| leaders.any(|leader| leader == authority))
+        };
+        let shape = Shape::of(
+            author,
+            round,
+            includes,
+            claims,
+            &self.committee,
+            self.quorum_threshold(),
+        )
+        .map_err(|e| e.to_string())?;
+        if shape == Shape::Sparse {
+            if leads(author, round) {
+                return Err("a sparse block by a leader of its round".to_string());
+            }
+            if let Some(other) = includes[1..]
+                .iter()
+                .find(|include| !leads(include.authority, include.round))
+            {
+                return Err(format!("a sparse block on {other}, which does not lead"));
+            }
+        }
+        if let Some(claim) = claims
+            .iter()
+            .find(|claim| !leads(claim.authority, claim.round))
+        {
+            return Err(format!("a claim for {claim}, which does not lead"));
+        }
+        Ok(())
     }
 
     /// Whether f + 1 other authors (by stake) hold blocks of `round`: the replica is behind.

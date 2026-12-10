@@ -45,6 +45,7 @@ impl BlockDigest {
         authority: Authority,
         round: RoundNumber,
         includes: &[BlockReference],
+        claims: &[BlockReference],
         transactions: &[Transaction],
         timestamp_ns: u64,
     ) -> Self {
@@ -53,6 +54,11 @@ impl BlockDigest {
         round.crypto_hash(&mut hasher);
         for include in includes {
             include.crypto_hash(&mut hasher);
+        }
+        // The count separates the claims from the references before them.
+        (claims.len() as u64).crypto_hash(&mut hasher);
+        for claim in claims {
+            claim.crypto_hash(&mut hasher);
         }
         for tx in transactions {
             // Cast to u64 so the length prefix is platform-independent.

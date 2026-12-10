@@ -9,7 +9,7 @@ use std::{
 
 use consensus::protocol::ConsensusProtocol;
 use dag::authority::Authority;
-use dag::config::{AdaptivePull, BuildRule, ImportExport, PullParameters, SyncParameters};
+use dag::config::{AdaptivePull, BuildRule, Design, ImportExport, PullParameters, SyncParameters};
 use dag::events::Event;
 use dag::metrics::{BlockKind, MessageKind, MetricsSnapshot};
 use dag::test_util::committee;
@@ -864,4 +864,94 @@ fn the_adaptive_pull_keeps_a_lossy_network_live() {
     // The stock fetcher commits a handful of leaders in this run (see the test above).
     let commits = result.storages[0].iter_commits().count();
     assert!(commits > 50, "{commits} commits");
+}
+
+#[test]
+fn the_sparse_kpartial_design_commits_under_both_rules() {
+    for protocol in [
+        ConsensusProtocol::Mysticeti {
+            leader_count: NonZeroUsize::new(1).unwrap(),
+        },
+        ConsensusProtocol::BlueBottlePartiallySynchronous {
+            leader_count: NonZeroUsize::new(1).unwrap(),
+        },
+    ] {
+        let mut config = SimulationConfig {
+            committee_size: 10,
+            duration_secs: 10,
+            record_events: true,
+            ..Default::default()
+        };
+        config.replica_parameters.consensus = protocol.clone();
+        config.replica_parameters.dag.design = Design::Kpartial {
+            depth: 1000,
+            sparse: true,
+        };
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass, "{protocol:?}");
+        let commits = result.storages[0].iter_commits().count();
+        assert!(commits > 50, "{protocol:?}: {commits} commits");
+        // Most blocks reference their own and the leader's block alone.
+        let (sparse, all) = result
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Built { includes, .. } => Some(includes.len() == 2),
+                _ => None,
+            })
+            .fold((0, 0), |(s, a), sparse| (s + sparse as usize, a + 1));
+        assert!(
+            2 * sparse > all,
+            "{protocol:?}: {sparse} of {all} blocks sparse"
+        );
+    }
+}
+
+#[test]
+fn the_sparse_design_stays_live_under_loss() {
+    // The threshold clock moves up on one block of a higher round; a sparse block brings no
+    // quorum of the round below with it, so a builder that trusted the clock built invalid
+    // sparse blocks on non-leaders, which every other node rejected, and the run froze.
+    for seed in 1..=3 {
+        let mut config = SimulationConfig {
+            committee_size: 10,
+            duration_secs: 30,
+            rng_seed: seed,
+            record_events: true,
+            loss: Some(LossConfig::new(0.001)),
+            ..Default::default()
+        };
+        config.replica_parameters.consensus = ConsensusProtocol::BlueBottlePartiallySynchronous {
+            leader_count: NonZeroUsize::new(1).unwrap(),
+        };
+        config.replica_parameters.dag.build = BuildRule::Reactive;
+        config.replica_parameters.dag.design = Design::Kpartial {
+            depth: 1000,
+            sparse: true,
+        };
+        config.replica_parameters.dag.sync = SyncParameters {
+            stream_backlog: true,
+            resubscribe_ms: Some(1000),
+            pull: Some(PullParameters {
+                timer_ms: 100,
+                adaptive: Some(AdaptivePull::default()),
+                ..Default::default()
+            }),
+        };
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+        let last = result
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Built { time_ns, .. } => Some(*time_ns),
+                _ => None,
+            })
+            .max()
+            .unwrap();
+        assert!(
+            last > 28_000_000_000,
+            "seed {seed}: the last block was built at {last} ns"
+        );
+    }
 }

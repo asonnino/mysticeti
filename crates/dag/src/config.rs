@@ -71,6 +71,36 @@ pub struct DagParameters {
     /// When a replica builds its next block before the round timeout.
     #[serde(default, skip_serializing_if = "BuildRule::is_stock")]
     pub build: BuildRule,
+    /// The shape of the DAG: stock mysticeti, or the K-partial designs. In the `variant: value`
+    /// map form of the other enums of configs.
+    #[serde(
+        default,
+        skip_serializing_if = "Design::is_stock",
+        with = "serde_yaml::with::singleton_map"
+    )]
+    pub design: Design,
+}
+
+/// The shape of the DAG and what a replica needs before it admits a block.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Design {
+    /// Stock mysticeti: a block references a quorum of the round below and any earlier blocks
+    /// not yet referenced; a replica admits a block once it holds its whole causal history.
+    #[default]
+    Stock,
+    /// The K-partial designs (`SValid`): a block references its author's latest block first,
+    /// and blocks of other authors only one round below, at most one each; it is dense (a
+    /// quorum one round below) or, when `sparse`, may be sparse (its author's block one round
+    /// below and leader blocks there). A replica admits a block once it holds the windows to
+    /// `depth` of its references.
+    Kpartial { depth: u64, sparse: bool },
+}
+
+impl Design {
+    pub fn is_stock(&self) -> bool {
+        *self == Self::Stock
+    }
 }
 
 /// When a replica holding a quorum of round r builds its block of round r + 1 before the round
@@ -252,6 +282,7 @@ impl Default for DagParameters {
             fsync: dag_defaults::default_fsync(),
             sync: SyncParameters::default(),
             build: BuildRule::Stock,
+            design: Design::Stock,
         }
     }
 }

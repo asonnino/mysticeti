@@ -10,7 +10,7 @@ use crate::{
     authority::Authority,
     committee::Committee,
     committee::Stake,
-    config::{AdaptivePull, SyncParameters},
+    config::{AdaptivePull, Design, SyncParameters},
     consensus::{CommittedSubDag, DagConsensus},
     context::{Ctx, ctx_select},
     core::{
@@ -25,7 +25,7 @@ use crate::{
     sync::{
         network::{Connection, Network, NetworkMessage},
         queueing::QueueingMonitor,
-        synchronizer::{BlockDisseminator, BlockFetcher, SynchronizerParameters},
+        synchronizer::{BlockDisseminator, BlockFetcher, Request, SynchronizerParameters},
     },
 };
 
@@ -48,6 +48,8 @@ pub struct NetworkSyncerInner<C: Ctx, D: DagConsensus> {
     crypto: CryptoVerifier,
     round_timeout: Duration,
     pub(crate) sync: SyncParameters,
+    /// The shape of the DAG, which `Block::verify` checks.
+    design: Design,
     /// The queueing delay of the blocks that arrive, for the pull's congestion control.
     pub(crate) queueing: QueueingMonitor,
     stop: mpsc::Sender<()>,
@@ -71,6 +73,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
         commit_handler.recover_committed(committed);
         let committee = core.committee().clone();
         let committee_size = committee.len();
+        let design = core.design();
         let quorum_threshold = core.quorum_threshold();
         let crypto = core.verifier();
         let wal_syncer = core.wal_syncer();
@@ -95,6 +98,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
             quorum_threshold,
             crypto,
             round_timeout,
+            design,
             queueing: QueueingMonitor::new(
                 committee_size,
                 Duration::from_millis(
@@ -263,9 +267,12 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                     {
                         inner.queueing.observe(peer, C::timestamp_utc(), sent_at);
                     }
-                    if let Err(e) =
-                        block.verify(&inner.committee, inner.quorum_threshold, &inner.crypto)
-                    {
+                    if let Err(e) = block.verify(
+                        &inner.committee,
+                        inner.quorum_threshold,
+                        &inner.crypto,
+                        inner.design,
+                    ) {
                         tracing::warn!(
                             "Rejected incorrect block {} from {}: {:?}",
                             block.reference(),
@@ -283,7 +290,22 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                         break;
                     }
                     let authority = Authority::from(connection.peer_id);
-                    if disseminator.request_blocks(authority, references).is_none() {
+                    if disseminator
+                        .request_blocks(authority, Request::Blocks(references))
+                        .is_none()
+                    {
+                        break;
+                    }
+                }
+                NetworkMessage::RequestVotes(claimed) => {
+                    if claimed.len() > MAXIMUM_BLOCK_REQUEST {
+                        break;
+                    }
+                    let authority = Authority::from(connection.peer_id);
+                    if disseminator
+                        .request_blocks(authority, Request::Votes(claimed))
+                        .is_none()
+                    {
                         break;
                     }
                 }

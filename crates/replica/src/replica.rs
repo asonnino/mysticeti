@@ -133,6 +133,7 @@ impl Replica {
             crypto,
         );
         core.set_build_rule(parameters.dag.build);
+        core.set_design(parameters.dag.design);
         let network_synchronizer = NetworkSyncer::start(
             network,
             core,

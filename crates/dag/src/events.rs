@@ -58,6 +58,11 @@ pub enum Event {
         node: Authority,
         block: BlockId,
         includes: Vec<BlockId>,
+        /// The claims of the block (K-partial sparse design); empty otherwise.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        claims: Vec<BlockId>,
+        /// The block's encoded size, in bytes.
+        bytes: u64,
         time_ns: u64,
     },
     /// `node` admitted `block` into its DAG.
