@@ -1,7 +1,11 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use futures::future::join_all;
 use tokio::sync::mpsc;
@@ -16,6 +20,7 @@ use crate::{
     sync::{
         net_sync::{self, NetworkSyncerInner},
         network::NetworkMessage,
+        pull_control::PullControl,
     },
 };
 
@@ -25,6 +30,8 @@ pub struct SynchronizerParameters {
     pub sample_precision: Duration,
     pub grace_period: Duration,
     pub stream_interval: Duration,
+    /// See [`crate::config::SyncParameters::stream_backlog`].
+    pub stream_backlog: bool,
 }
 
 impl Default for SynchronizerParameters {
@@ -35,6 +42,7 @@ impl Default for SynchronizerParameters {
             sample_precision: Duration::from_secs(5),
             grace_period: Duration::from_secs(15),
             stream_interval: Duration::from_secs(1),
+            stream_backlog: false,
         }
     }
 }
@@ -44,9 +52,21 @@ pub struct BlockDisseminator<C: Ctx, D: DagConsensus> {
     inner: Arc<NetworkSyncerInner<C, D>>,
     own_blocks: Option<C::JoinHandle<Option<()>>>,
     other_blocks: Vec<C::JoinHandle<Option<()>>>,
+    /// The queue of the peer's requests, and the task that answers them.
+    responder: Option<Responder<C>>,
     parameters: SynchronizerParameters,
     metrics: Arc<Metrics>,
 }
+
+/// The queue of a peer's requests, and the task that answers them.
+type Responder<C> = (
+    mpsc::Sender<Vec<BlockReference>>,
+    <C as Ctx>::JoinHandle<Option<()>>,
+);
+
+/// Most requests from one peer queued for an answer; a request beyond them is dropped, and the
+/// peer asks again.
+const QUEUED_REQUESTS: usize = 16;
 
 impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
     pub fn new(
@@ -60,6 +80,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             inner,
             own_blocks: None,
             other_blocks: Vec::new(),
+            responder: None,
             parameters,
             metrics,
         }
@@ -75,34 +96,67 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             C::abort(&handle);
             waiters.push(handle);
         }
+        if let Some((_, handle)) = self.responder.take() {
+            C::abort(&handle);
+            waiters.push(handle);
+        }
         join_all(waiters).await;
     }
 
-    pub async fn send_blocks(
+    /// Queue a request from `peer` for an answer by the responder task, without waiting: the
+    /// connection keeps reading while the answers wait for room on the link. Two replicas that
+    /// each waited to answer the other, with both links full, would stop reading for good.
+    /// `None` once the responder has stopped.
+    pub fn request_blocks(
         &mut self,
         peer: Authority,
         references: Vec<BlockReference>,
     ) -> Option<()> {
-        let mut missing = Vec::new();
-        for reference in references {
-            let stored_block = self.inner.block_reader.get_block(reference);
-            let found = stored_block.is_some();
-            match stored_block {
-                Some(block) => {
-                    let message = NetworkMessage::Block(block);
-                    self.metrics
-                        .observe_message_sent(MessageKind::Response, &message);
-                    self.sender.send(message).await.ok()?
-                }
-                None => missing.push(reference),
-            }
-            self.metrics
-                .inc_block_sync_requests_received(peer, SyncRequestFulfilled::from(found));
+        let (requests, _) = self.responder.get_or_insert_with(|| {
+            let (sender, receiver) = mpsc::channel(QUEUED_REQUESTS);
+            let handle = C::spawn(Self::respond(
+                self.sender.clone(),
+                self.inner.clone(),
+                self.metrics.clone(),
+                peer,
+                receiver,
+            ));
+            (sender, handle)
+        });
+        match requests.try_send(references) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Some(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
         }
-        let message = NetworkMessage::BlockNotFound(missing);
-        self.metrics
-            .observe_message_sent(MessageKind::NotFound, &message);
-        self.sender.send(message).await.ok()
+    }
+
+    /// Answer `peer`'s requests in order: each block held, then the references not held.
+    async fn respond(
+        sender: mpsc::Sender<NetworkMessage>,
+        inner: Arc<NetworkSyncerInner<C, D>>,
+        metrics: Arc<Metrics>,
+        peer: Authority,
+        mut requests: mpsc::Receiver<Vec<BlockReference>>,
+    ) -> Option<()> {
+        while let Some(references) = requests.recv().await {
+            let mut missing = Vec::new();
+            for reference in references {
+                let stored_block = inner.block_reader.get_block(reference);
+                let found = stored_block.is_some();
+                match stored_block {
+                    Some(block) => {
+                        let message = NetworkMessage::Block(block, C::timestamp_utc());
+                        metrics.observe_message_sent(MessageKind::Response, &message);
+                        sender.send(message).await.ok()?
+                    }
+                    None => missing.push(reference),
+                }
+                metrics.inc_block_sync_requests_received(peer, SyncRequestFulfilled::from(found));
+            }
+            let message = NetworkMessage::BlockNotFound(missing);
+            metrics.observe_message_sent(MessageKind::NotFound, &message);
+            sender.send(message).await.ok()?;
+        }
+        None
     }
 
     pub async fn disseminate_own_blocks(&mut self, round: RoundNumber) {
@@ -116,6 +170,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             self.inner.clone(),
             round,
             self.parameters.batch_size,
+            self.parameters.stream_backlog,
             self.metrics.clone(),
         ));
         self.own_blocks = Some(handle);
@@ -126,18 +181,23 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
         inner: Arc<NetworkSyncerInner<C, D>>,
         mut round: RoundNumber,
         batch_size: usize,
+        backlog: bool,
         metrics: Arc<Metrics>,
     ) -> Option<()> {
         loop {
             let notified = inner.notify.notified();
             let blocks = inner.block_reader.get_own_blocks(round, batch_size);
+            let full = blocks.len() == batch_size;
             for block in blocks {
                 round = block.round();
-                let message = NetworkMessage::Block(block);
+                let message = NetworkMessage::Block(block, C::timestamp_utc());
                 metrics.observe_message_sent(MessageKind::Push, &message);
                 to.send(message).await.ok()?;
             }
-            notified.await
+            // A full batch may leave more behind it: with a backlog, read on at once.
+            if !(backlog && full) {
+                notified.await
+            }
         }
     }
 
@@ -174,7 +234,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                 .get_others_blocks(round, author, batch_size);
             for block in blocks {
                 round = block.round();
-                let message = NetworkMessage::Block(block);
+                let message = NetworkMessage::Block(block, C::timestamp_utc());
                 metrics.observe_message_sent(MessageKind::Relay, &message);
                 to.send(message).await.ok()?;
             }
@@ -239,6 +299,20 @@ struct BlockFetcherWorker<C: Ctx, D: DagConsensus> {
     metrics: Arc<Metrics>,
     missing: HashMap<BlockReference, Duration>,
     enable: bool,
+    /// The blocks the pull is after, when the sync parameters configure one.
+    pulls: HashMap<BlockReference, Pull>,
+    /// The pull's congestion control, when it is adaptive.
+    control: Option<PullControl>,
+}
+
+/// One block the pull is after.
+struct Pull {
+    /// The requests sent for it so far.
+    tries: u32,
+    /// When it is next due.
+    next_at: Duration,
+    /// When the last request for it was sent.
+    sent_at: Duration,
 }
 
 impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
@@ -249,6 +323,12 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
         metrics: Arc<Metrics>,
         enable: bool,
     ) -> Self {
+        let control = inner
+            .sync
+            .pull
+            .as_ref()
+            .and_then(|pull| pull.adaptive.clone())
+            .map(PullControl::new);
         Self {
             id,
             inner,
@@ -258,14 +338,24 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             metrics,
             missing: Default::default(),
             enable,
+            pulls: Default::default(),
+            control,
         }
     }
 
     async fn run(mut self) -> Option<()> {
+        let interval = match &self.inner.sync.pull {
+            Some(pull) => Duration::from_millis(pull.tick_ms.max(1)),
+            None => self.parameters.sample_precision,
+        };
         loop {
             ctx_select! { C;
-                _ = C::sleep(self.parameters.sample_precision) => {
-                    self.sync_strategy().await
+                _ = C::sleep(interval) => {
+                    if self.inner.sync.pull.is_some() {
+                        self.pull_strategy().await
+                    } else {
+                        self.sync_strategy().await
+                    }
                 }
                 message = self.receiver.recv() => {
                     match message {
@@ -281,6 +371,113 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                         }
                         None => return None,
                     }
+                }
+            }
+        }
+    }
+
+    /// Request each missing block from the author of a block waiting for it, which held it when
+    /// it built on it, the latest such author first: at once when the replica is behind or the
+    /// block lies two rounds or more below its quorum round (it is not in flight: a gap in the
+    /// history of blocks already held), otherwise once the block has been missing for the pull
+    /// timer, which leaves time for a push in flight to arrive; again after each retry
+    /// interval, from the next such author; and no more once it is more than the pull depth
+    /// below the lowest undecided leader.
+    async fn pull_strategy(&mut self) {
+        let Some(pull) = self.inner.sync.pull.clone().filter(|_| self.enable) else {
+            return;
+        };
+        let now = C::timestamp_utc();
+        let state = self.inner.syncer.pull_state().await;
+        let missing: HashSet<BlockReference> = state.missing.iter().map(|(r, _)| *r).collect();
+        let control = &mut self.control;
+        self.pulls.retain(|reference, entry| {
+            let wanted = missing.contains(reference);
+            if !wanted
+                && entry.tries > 0
+                && let Some(control) = control.as_mut()
+            {
+                // Arrived, by the answer or otherwise; the response time of a block requested
+                // more than once is ambiguous.
+                control.arrived((entry.tries == 1).then(|| now.saturating_sub(entry.sent_at)));
+            }
+            wanted
+        });
+
+        if let Some(control) = self.control.as_mut() {
+            control.tick(now, || self.inner.queueing.take_mean());
+        }
+        let timer = Duration::from_millis(pull.timer_ms);
+        // References that may still be sent this tick: the window less those in flight.
+        let mut budget = self.control.as_ref().map(|control| {
+            let in_flight = self
+                .pulls
+                .values()
+                .filter(|entry| entry.tries > 0 && now < entry.next_at)
+                .count();
+            control.window().saturating_sub(in_flight)
+        });
+        let mut requests: BTreeMap<Authority, Vec<BlockReference>> = BTreeMap::new();
+        for (reference, holders) in state.missing {
+            if pull
+                .depth
+                .is_some_and(|depth| reference.round + depth < state.lowest_undecided)
+            {
+                self.pulls.remove(&reference);
+                continue;
+            }
+            let entry = self.pulls.entry(reference).or_insert(Pull {
+                tries: 0,
+                next_at: now + timer,
+                sent_at: now,
+            });
+            let old = reference.round + 2 <= state.quorum_round;
+            if (state.behind || old) && entry.tries == 0 {
+                entry.next_at = entry.next_at.min(now);
+            }
+            if now < entry.next_at {
+                continue;
+            }
+            if budget == Some(0) {
+                continue;
+            }
+            let peer = if holders.is_empty() {
+                reference.authority
+            } else {
+                holders[entry.tries as usize % holders.len()]
+            };
+            if peer == self.id {
+                continue;
+            }
+            if let Some(budget) = budget.as_mut() {
+                *budget -= 1;
+            }
+            requests.entry(peer).or_default().push(reference);
+        }
+        // Only a request sent counts as a try: one that finds the peer's queue full is due
+        // again at the next tick.
+        for (peer, references) in requests {
+            let Some(sender) = self.senders.get(&peer) else {
+                continue;
+            };
+            for chunk in references.chunks(net_sync::MAXIMUM_BLOCK_REQUEST) {
+                let Ok(permit) = sender.try_reserve() else {
+                    break;
+                };
+                let message = NetworkMessage::RequestBlocks(chunk.to_vec());
+                self.metrics
+                    .observe_message_sent(MessageKind::Request, &message);
+                permit.send(message);
+                self.metrics.inc_block_sync_requests_sent(peer);
+                for reference in chunk {
+                    let entry = self.pulls.get_mut(reference).expect("requested");
+                    entry.tries += 1;
+                    entry.sent_at = now;
+                    entry.next_at = now
+                        + match &self.control {
+                            Some(control) => control.retry_after(entry.tries, pull.backoff_after),
+                            None => pull.retry_after(entry.tries),
+                        };
                 }
             }
         }

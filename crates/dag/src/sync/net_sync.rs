@@ -10,6 +10,7 @@ use crate::{
     authority::Authority,
     committee::Committee,
     committee::Stake,
+    config::{AdaptivePull, SyncParameters},
     consensus::{CommittedSubDag, DagConsensus},
     context::{Ctx, ctx_select},
     core::{
@@ -23,6 +24,7 @@ use crate::{
     storage::BlockReader,
     sync::{
         network::{Connection, Network, NetworkMessage},
+        queueing::QueueingMonitor,
         synchronizer::{BlockDisseminator, BlockFetcher, SynchronizerParameters},
     },
 };
@@ -45,15 +47,20 @@ pub struct NetworkSyncerInner<C: Ctx, D: DagConsensus> {
     quorum_threshold: Stake,
     crypto: CryptoVerifier,
     round_timeout: Duration,
+    pub(crate) sync: SyncParameters,
+    /// The queueing delay of the blocks that arrive, for the pull's congestion control.
+    pub(crate) queueing: QueueingMonitor,
     stop: mpsc::Sender<()>,
 }
 
 impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         network: Network,
         mut core: Core<C, D>,
         round_timeout: Duration,
         enable_synchronizer: bool,
+        sync: SyncParameters,
         mut commit_handler: CommitHandler<C>,
         metrics: Arc<Metrics>,
         commit_consumer: Option<mpsc::Sender<CommittedSubDag>>,
@@ -63,6 +70,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
         let committed = core.take_recovered_committed_blocks();
         commit_handler.recover_committed(committed);
         let committee = core.committee().clone();
+        let committee_size = committee.len();
         let quorum_threshold = core.quorum_threshold();
         let crypto = core.verifier();
         let wal_syncer = core.wal_syncer();
@@ -87,6 +95,16 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
             quorum_threshold,
             crypto,
             round_timeout,
+            queueing: QueueingMonitor::new(
+                committee_size,
+                Duration::from_millis(
+                    sync.pull
+                        .as_ref()
+                        .and_then(|pull| pull.adaptive.as_ref())
+                        .map_or(AdaptivePull::default().base_window_ms, |a| a.base_window_ms),
+                ),
+            ),
+            sync,
             stop: stop_sender.clone(),
         });
         let block_fetcher = Arc::new(BlockFetcher::start(
@@ -195,7 +213,10 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
         let mut disseminator = BlockDisseminator::new(
             connection.sender.clone(),
             inner.clone(),
-            SynchronizerParameters::default(),
+            SynchronizerParameters {
+                stream_backlog: inner.sync.stream_backlog,
+                ..Default::default()
+            },
             metrics.clone(),
         );
 
@@ -203,13 +224,45 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
         inner.syncer.authority_connection(id, true).await;
 
         let peer = id;
-        while let Some(message) = inner.recv_or_stopped(&mut connection.receiver).await {
+        let resubscribe = inner.sync.resubscribe_ms.map(Duration::from_millis);
+        loop {
+            let message = match resubscribe {
+                None => inner.recv_or_stopped(&mut connection.receiver).await,
+                // Nothing from the peer for a while: the subscription may have been lost.
+                Some(quiet) => ctx_select! { C;
+                    message = inner.recv_or_stopped(&mut connection.receiver) => message,
+                    _ = C::sleep(quiet) => {
+                        let last_seen = inner.block_reader.last_seen_by_authority(peer);
+                        let subscribe = NetworkMessage::SubscribeOwnFrom(last_seen);
+                        // Never wait here: a full link is not quiet, and waiting would stop
+                        // the reading.
+                        if let Ok(permit) = connection.sender.try_reserve() {
+                            metrics.observe_message_sent(MessageKind::Subscribe, &subscribe);
+                            permit.send(subscribe);
+                        } else if connection.sender.is_closed() {
+                            return None;
+                        }
+                        continue;
+                    }
+                },
+            };
+            let Some(message) = message else {
+                break;
+            };
             match message {
                 NetworkMessage::SubscribeOwnFrom(round) => {
                     disseminator.disseminate_own_blocks(round).await
                 }
-                NetworkMessage::Block(block) => {
+                NetworkMessage::Block(block, sent_at) => {
                     tracing::debug!("Received {} from {}", block.reference(), peer);
+                    if inner
+                        .sync
+                        .pull
+                        .as_ref()
+                        .is_some_and(|p| p.adaptive.is_some())
+                    {
+                        inner.queueing.observe(peer, C::timestamp_utc(), sent_at);
+                    }
                     if let Err(e) =
                         block.verify(&inner.committee, inner.quorum_threshold, &inner.crypto)
                     {
@@ -230,11 +283,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                         break;
                     }
                     let authority = Authority::from(connection.peer_id);
-                    if disseminator
-                        .send_blocks(authority, references)
-                        .await
-                        .is_none()
-                    {
+                    if disseminator.request_blocks(authority, references).is_none() {
                         break;
                     }
                 }

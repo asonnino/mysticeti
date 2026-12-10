@@ -80,9 +80,12 @@ impl SimulationRunner {
             .latency
             .validate()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        if let Some(uplink) = &config.uplink {
-            uplink
-                .validate()
+        if let Some(loss) = &config.loss {
+            loss.validate_for(config.committee_size)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        }
+        for link in config.uplink.iter().chain(&config.downlink) {
+            link.validate()
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         }
         config
@@ -288,7 +291,9 @@ impl SimulationState {
                 protocol.leader_election,
             )
             .with_jitter(config.jitter)
-            .with_uplink(config.uplink.clone());
+            .with_uplink(config.uplink.clone())
+            .with_downlink(config.downlink.clone())
+            .with_loss(config.loss.clone());
 
         let committee_size = config.committee_size;
         Self {

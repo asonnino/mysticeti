@@ -121,7 +121,7 @@ impl Replica {
         let enable_synchronizer = parameters.dag.enable_synchronizer;
         let fsync = parameters.dag.fsync;
         let committer = Committer::new(committee.clone(), storage.block_reader().clone(), protocol);
-        let core = Core::open(
+        let mut core = Core::open(
             block_handler,
             authority,
             committee,
@@ -132,11 +132,13 @@ impl Replica {
             committer,
             crypto,
         );
+        core.set_build_rule(parameters.dag.build);
         let network_synchronizer = NetworkSyncer::start(
             network,
             core,
             round_timeout,
             enable_synchronizer,
+            parameters.dag.sync.clone(),
             commit_handler,
             metrics.clone(),
             commit_consumer,

@@ -9,7 +9,7 @@ use dag::{
     authority::Authority,
     block::{Block, BlockReference, RoundNumber},
     consensus::{CommittedSubDag, DagConsensus},
-    core::{core_thread::CoreDispatch, syncer::Syncer},
+    core::{PullState, core_thread::CoreDispatch, syncer::Syncer},
     data::Data,
 };
 
@@ -71,6 +71,10 @@ impl<D: DagConsensus> CoreDispatch<SimulatorContext, D> for InlineDispatcher<D> 
             .block_manager()
             .missing_blocks()
             .to_vec()
+    }
+
+    async fn pull_state(&self) -> PullState {
+        self.syncer.lock().await.core().pull_state()
     }
 
     async fn authority_connection(&self, authority: Authority, connected: bool) {

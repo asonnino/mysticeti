@@ -65,6 +65,168 @@ pub struct DagParameters {
     pub enable_synchronizer: bool,
     #[serde(default = "dag_defaults::default_fsync")]
     pub fsync: bool,
+    /// How blocks travel between replicas.
+    #[serde(default)]
+    pub sync: SyncParameters,
+    /// When a replica builds its next block before the round timeout.
+    #[serde(default, skip_serializing_if = "BuildRule::is_stock")]
+    pub build: BuildRule,
+}
+
+/// When a replica holding a quorum of round r builds its block of round r + 1 before the round
+/// timeout.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BuildRule {
+    /// Once it holds the leader blocks of round r from every connected leader.
+    #[default]
+    Stock,
+    /// Decision D6: at once when f + 1 other authors hold blocks of round r + 1; otherwise once
+    /// it holds the leader block of round r of every connected leader that has not moved past
+    /// r without one, and, for every leader block of round r − 1 it holds of a slot not yet
+    /// decided, votes for it from a quorum of round r.
+    Reactive,
+}
+
+impl BuildRule {
+    pub fn is_stock(&self) -> bool {
+        *self == Self::Stock
+    }
+}
+
+/// How blocks travel between replicas.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct SyncParameters {
+    /// Stream a subscriber all of the replica's own blocks it lacks, batch after batch, rather
+    /// than one batch for each block the replica builds; a peer that catches up then receives
+    /// history as fast as the links carry it, not about one batch a round.
+    #[serde(default)]
+    pub stream_backlog: bool,
+    /// Pull missing blocks from the authors of the blocks waiting for them (see
+    /// [`PullParameters`]); without it, the stock fetcher asks a random peer for blocks missing
+    /// for 15 s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<PullParameters>,
+    /// Resend a subscription to a peer from which nothing has arrived for this many ms: on lossy
+    /// links the first may be lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resubscribe_ms: Option<u64>,
+}
+
+/// When and whom a replica asks for the blocks it lacks.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PullParameters {
+    /// A missing block is requested this long after it is first found missing, and at once when
+    /// the replica is behind.
+    #[serde(default = "pull_defaults::timer_ms")]
+    pub timer_ms: u64,
+    /// After this many requests for one block, the interval between them doubles each time.
+    #[serde(default = "pull_defaults::backoff_after")]
+    pub backoff_after: u32,
+    /// The longest interval between two requests for one block.
+    #[serde(default = "pull_defaults::retry_cap_ms")]
+    pub retry_cap_ms: u64,
+    /// Stop pulling a block more than this many rounds below the lowest undecided leader; never
+    /// when unset. Only K-partial admission may stop: a dense replica must admit a block's whole
+    /// history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u64>,
+    /// How often the puller looks for missing blocks.
+    #[serde(default = "pull_defaults::tick_ms")]
+    pub tick_ms: u64,
+    /// Retry after a timeout from the measured response times, and keep at most a window of
+    /// references in flight (see [`AdaptivePull`]); without it, retries follow `timer_ms`,
+    /// `backoff_after` and `retry_cap_ms`, and nothing bounds the references in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<AdaptivePull>,
+}
+
+/// The congestion control of the pull. The retry timeout is the smoothed response time of
+/// blocks requested once plus `deviations` mean deviations (four in TCP's), doubled for each
+/// further request after the first `backoff_after` of [`PullParameters`].
+/// The window of references in flight follows the queueing delay, not the timeouts (which loss
+/// alone causes). Every block carries its send time; its one-way delay above the least from its
+/// sender over the last `base_window_ms` is queueing. Once per response time, if the mean
+/// queueing delay of the blocks that arrived exceeds `queue_target_ms`, the window shrinks by
+/// `decrease`; otherwise it doubles until it first shrinks, and grows by `initial_window` after.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AdaptivePull {
+    /// Mean deviations of the response time in the timeout.
+    pub deviations: u32,
+    pub initial_rto_ms: u64,
+    pub min_rto_ms: u64,
+    pub max_rto_ms: u64,
+    pub initial_window: usize,
+    pub min_window: usize,
+    pub max_window: usize,
+    /// The queueing delay above which the window shrinks.
+    pub queue_target_ms: u64,
+    /// The factor by which it shrinks.
+    pub decrease: f64,
+    /// How long the least one-way delay from each peer is remembered as its base.
+    pub base_window_ms: u64,
+}
+
+impl Default for AdaptivePull {
+    fn default() -> Self {
+        Self {
+            deviations: 1,
+            initial_rto_ms: 500,
+            min_rto_ms: 50,
+            max_rto_ms: 10_000,
+            initial_window: 20,
+            min_window: 10,
+            max_window: 2_000,
+            queue_target_ms: 100,
+            decrease: 0.7,
+            base_window_ms: 60_000,
+        }
+    }
+}
+
+pub mod pull_defaults {
+    pub fn timer_ms() -> u64 {
+        500
+    }
+
+    pub fn backoff_after() -> u32 {
+        3
+    }
+
+    pub fn retry_cap_ms() -> u64 {
+        2000
+    }
+
+    pub fn tick_ms() -> u64 {
+        10
+    }
+}
+
+impl Default for PullParameters {
+    fn default() -> Self {
+        Self {
+            timer_ms: pull_defaults::timer_ms(),
+            backoff_after: pull_defaults::backoff_after(),
+            retry_cap_ms: pull_defaults::retry_cap_ms(),
+            depth: None,
+            tick_ms: pull_defaults::tick_ms(),
+            adaptive: None,
+        }
+    }
+}
+
+impl PullParameters {
+    /// The wait after the `tries`-th request for a block before the next.
+    pub fn retry_after(&self, tries: u32) -> Duration {
+        let timer = self.timer_ms as f64;
+        let doublings = tries
+            .saturating_sub(self.backoff_after.saturating_sub(1))
+            .min(30);
+        let ms =
+            (timer * f64::from(1u32 << doublings)).min(self.retry_cap_ms.max(self.timer_ms) as f64);
+        Duration::from_millis(ms as u64)
+    }
 }
 
 pub mod dag_defaults {
@@ -88,6 +250,8 @@ impl Default for DagParameters {
             max_block_size: dag_defaults::default_max_block_size(),
             enable_synchronizer: dag_defaults::default_enable_synchronizer(),
             fsync: dag_defaults::default_fsync(),
+            sync: SyncParameters::default(),
+            build: BuildRule::Stock,
         }
     }
 }
@@ -98,4 +262,35 @@ pub struct ReplicaIdentifier {
     pub stake: Stake,
     pub network_address: SocketAddr,
     pub metrics_address: SocketAddr,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::PullParameters;
+
+    #[test]
+    fn retries_back_off_after_the_configured_tries_up_to_the_cap() {
+        let pull = PullParameters {
+            timer_ms: 100,
+            backoff_after: 3,
+            retry_cap_ms: 1000,
+            ..Default::default()
+        };
+        let waits: Vec<_> = (1..=7).map(|tries| pull.retry_after(tries)).collect();
+        let ms = |x| Duration::from_millis(x);
+        assert_eq!(
+            waits,
+            [
+                ms(100),
+                ms(100),
+                ms(200),
+                ms(400),
+                ms(800),
+                ms(1000),
+                ms(1000)
+            ]
+        );
+    }
 }

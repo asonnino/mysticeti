@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    block::{Block, BlockReference},
+    block::{Block, BlockReference, RoundNumber},
     committee::Committee,
     data::Data,
     storage::BlockReader,
@@ -25,6 +25,9 @@ pub struct BlockManager {
     /// Keeps all blocks that need to be synced in order to unblock the processing of other pending
     /// blocks. The indices of the vector correspond the authority indices.
     missing: Vec<HashSet<BlockReference>>,
+    /// The highest round of a block each author has had pending; with the admitted blocks, the
+    /// highest round seen of each author (a pending block, once admitted, is seen).
+    highest_pending: Vec<RoundNumber>,
     block_reader: BlockReader,
 }
 
@@ -34,6 +37,7 @@ impl BlockManager {
             blocks_pending: Default::default(),
             block_references_waiting: Default::default(),
             missing: (0..committee.len()).map(|_| HashSet::new()).collect(),
+            highest_pending: vec![0; committee.len()],
             block_reader,
         }
     }
@@ -75,6 +79,8 @@ impl BlockManager {
             self.missing[block_reference.authority.index()].remove(block_reference);
 
             if !processed {
+                let highest = &mut self.highest_pending[block_reference.authority.index()];
+                *highest = (*highest).max(block_reference.round);
                 self.blocks_pending.insert(*block_reference, block);
             } else {
                 let block_reference = *block_reference;
@@ -117,6 +123,22 @@ impl BlockManager {
 
     pub fn missing_blocks(&self) -> &[HashSet<BlockReference>] {
         &self.missing
+    }
+
+    /// The blocks waiting for `reference` to be admitted, in increasing round.
+    pub fn waiting_on(
+        &self,
+        reference: &BlockReference,
+    ) -> impl DoubleEndedIterator<Item = &BlockReference> {
+        self.block_references_waiting
+            .get(reference)
+            .into_iter()
+            .flatten()
+    }
+
+    /// The highest round of a block each author has had pending, indexed by author.
+    pub fn highest_pending(&self) -> &[RoundNumber] {
+        &self.highest_pending
     }
 }
 

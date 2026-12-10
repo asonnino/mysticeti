@@ -5,7 +5,7 @@ use std::{collections::HashSet, future::Future, sync::Arc, thread};
 
 use tokio::sync::{mpsc, oneshot};
 
-use super::syncer::Syncer;
+use super::{PullState, syncer::Syncer};
 use crate::{
     authority::Authority,
     block::{Block, BlockReference, RoundNumber},
@@ -24,6 +24,8 @@ pub trait CoreDispatch<C: Ctx, D: DagConsensus>: Send + Sync {
 
     fn get_missing_blocks(&self) -> impl Future<Output = Vec<HashSet<BlockReference>>> + Send + '_;
 
+    fn pull_state(&self) -> impl Future<Output = PullState> + Send + '_;
+
     fn authority_connection(
         &self,
         authority: Authority,
@@ -38,6 +40,7 @@ enum CoreThreadCommand {
     ForceNewBlock(RoundNumber, oneshot::Sender<()>),
     Cleanup(oneshot::Sender<()>),
     GetMissing(oneshot::Sender<Vec<HashSet<BlockReference>>>),
+    PullState(oneshot::Sender<PullState>),
     ConnectionEstablished(Authority, oneshot::Sender<()>),
     ConnectionDropped(Authority, oneshot::Sender<()>),
 }
@@ -104,6 +107,12 @@ impl<C: Ctx, D: DagConsensus> CoreDispatch<C, D> for ThreadedDispatcher<C, D> {
         rx.await.expect("core thread is not expected to stop")
     }
 
+    async fn pull_state(&self) -> PullState {
+        let (tx, rx) = oneshot::channel();
+        self.send(CoreThreadCommand::PullState(tx)).await;
+        rx.await.expect("core thread is not expected to stop")
+    }
+
     async fn authority_connection(&self, authority: Authority, connected: bool) {
         let (tx, rx) = oneshot::channel();
         let command = if connected {
@@ -152,6 +161,9 @@ impl<C: Ctx, D: DagConsensus> CoreThread<C, D> {
                 CoreThreadCommand::GetMissing(sender) => {
                     let missing = self.syncer.core().block_manager().missing_blocks();
                     sender.send(missing.to_vec()).ok();
+                }
+                CoreThreadCommand::PullState(sender) => {
+                    sender.send(self.syncer.core().pull_state()).ok();
                 }
                 CoreThreadCommand::ConnectionEstablished(authority, sender) => {
                     self.syncer.connect_authority(authority);

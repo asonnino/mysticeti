@@ -9,16 +9,17 @@ use std::{
 
 use consensus::protocol::ConsensusProtocol;
 use dag::authority::Authority;
-use dag::config::ImportExport;
+use dag::config::{AdaptivePull, BuildRule, ImportExport, PullParameters, SyncParameters};
 use dag::events::Event;
-use dag::metrics::{BlockKind, MetricsSnapshot};
+use dag::metrics::{BlockKind, MessageKind, MetricsSnapshot};
 use dag::test_util::committee;
 use indoc::indoc;
 use replica::config::ReplicaParameters;
 use replica::result::Outcome;
 use simulator::{
-    ExponentialJitter, Geography, LatencyModel, NetworkTopology, SimulatedNetwork,
-    SimulationConfig, SimulationMode, SimulationRunner, UniformLatency, UplinkConfig,
+    Bursts, DelayStep, ExponentialJitter, Geography, LatencyModel, LossConfig, NetworkTopology,
+    NodeLoss, SimulatedNetwork, SimulationConfig, SimulationMode, SimulationRunner, UniformLatency,
+    UplinkConfig, config::Crash,
 };
 
 #[test]
@@ -609,4 +610,258 @@ fn network_partition() {
     let results = runner.run().unwrap();
 
     assert_ne!(results.outcome, Outcome::Diverged);
+}
+
+#[test]
+fn the_pull_keeps_a_lossy_network_live() {
+    let commits = |pull: bool| {
+        let mut config = SimulationConfig {
+            duration_secs: 20,
+            loss: Some(LossConfig::new(0.01)),
+            ..Default::default()
+        };
+        if pull {
+            config.replica_parameters.dag.sync = SyncParameters {
+                stream_backlog: true,
+                resubscribe_ms: Some(1000),
+                pull: Some(PullParameters {
+                    timer_ms: 100,
+                    ..Default::default()
+                }),
+            };
+        }
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_ne!(result.outcome, Outcome::Diverged);
+        result.storages[0].iter_commits().count()
+    };
+    // At 1% packet loss the stock fetcher waits 15 s for each lost block; the pull asks the
+    // holders within about a round.
+    let stock = commits(false);
+    let pulled = commits(true);
+    assert!(
+        pulled > 5 * stock.max(1),
+        "{pulled} commits with the pull, {stock} without"
+    );
+}
+
+#[test]
+fn the_reactive_build_rule_stops_waiting_for_skipped_leaders() {
+    let commits = |build: BuildRule| {
+        let mut config = SimulationConfig {
+            committee_size: 10,
+            duration_secs: 20,
+            loss: Some(LossConfig::new(0.002)),
+            ..Default::default()
+        };
+        config.replica_parameters.consensus = ConsensusProtocol::Mysticeti {
+            leader_count: NonZeroUsize::new(1).unwrap(),
+        };
+        config.replica_parameters.dag.build = build;
+        config.replica_parameters.dag.sync = SyncParameters {
+            stream_backlog: true,
+            resubscribe_ms: Some(1000),
+            pull: Some(PullParameters {
+                timer_ms: 100,
+                ..Default::default()
+            }),
+        };
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+        result.storages[0].iter_commits().count()
+    };
+    // Under loss a lagging leader can jump a round; the stock rule then waits out the round
+    // timeout for a leader block that will never exist.
+    let stock = commits(BuildRule::Stock);
+    let reactive = commits(BuildRule::Reactive);
+    assert!(
+        10 * reactive > 11 * stock,
+        "{reactive} commits with the reactive rule, {stock} with the stock rule"
+    );
+}
+
+#[test]
+fn a_slow_downlink_delays_a_rejoining_node() {
+    // The time from the restart until the restarted node builds at the round node 0 reached.
+    let catch_up = |downlink_mbps: Option<f64>| {
+        let mut config = SimulationConfig {
+            committee_size: 4,
+            duration_secs: 30,
+            record_events: true,
+            downlink: downlink_mbps.map(UplinkConfig::new),
+            crashes: vec![Crash {
+                node: 1,
+                at_secs: 2.0,
+                restart_after_secs: Some(20.0),
+            }],
+            ..Default::default()
+        };
+        config.replica_parameters.dag.sync.stream_backlog = true;
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+        let built = |node: usize| -> Vec<(u64, u64)> {
+            result
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Built {
+                        node: n,
+                        block,
+                        time_ns,
+                        ..
+                    } if *n == Authority::from(node) => Some((block.round, *time_ns)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let up = 22_000_000_000;
+        let others = built(0);
+        built(1)
+            .into_iter()
+            .find(|&(round, t)| {
+                let reached = others
+                    .iter()
+                    .filter(|&&(_, t0)| t0 <= t)
+                    .map(|&(r, _)| r)
+                    .max();
+                t >= up && Some(round) >= reached
+            })
+            .map(|(_, t)| t - up)
+            .expect("the node catches up")
+    };
+    // Twenty seconds of history from three peers: at once into an unlimited downlink, at
+    // 2 Mb/s only as fast as it carries them.
+    let unlimited = catch_up(None);
+    let slow = catch_up(Some(2.0));
+    assert!(
+        slow > 2 * unlimited,
+        "caught up {} ms after the restart at 2 Mb/s, {} ms unlimited",
+        slow / 1_000_000,
+        unlimited / 1_000_000
+    );
+}
+
+#[test]
+fn a_choppy_network_stays_consistent_and_live() {
+    let mut config = SimulationConfig {
+        committee_size: 7,
+        duration_secs: 20,
+        loss: Some(LossConfig {
+            nodes: vec![NodeLoss {
+                node: 2,
+                sender: 0.0,
+                receiver: 0.3,
+                from_secs: 5.0,
+                until_secs: Some(10.0),
+            }],
+            bursts: Some(Bursts {
+                good_secs: 2.0,
+                bad_secs: 0.2,
+                bad_loss: 0.5,
+                scope: Default::default(),
+            }),
+            delay_steps: vec![
+                DelayStep {
+                    at_secs: 12.0,
+                    mean_ms: 100.0,
+                },
+                DelayStep {
+                    at_secs: 15.0,
+                    mean_ms: 0.0,
+                },
+            ],
+            ..LossConfig::new(0.001)
+        }),
+        ..Default::default()
+    };
+    config.replica_parameters.dag.build = BuildRule::Reactive;
+    config.replica_parameters.dag.sync = SyncParameters {
+        stream_backlog: true,
+        resubscribe_ms: Some(1000),
+        pull: Some(PullParameters {
+            timer_ms: 100,
+            ..Default::default()
+        }),
+    };
+    let result = SimulationRunner::new(config).run().unwrap();
+    assert_eq!(result.outcome, Outcome::Pass);
+    // About 200 rounds without impairments; every node must still commit through them.
+    for (node, storage) in result.storages.iter().enumerate() {
+        let commits = storage.iter_commits().count();
+        assert!(commits > 20, "node {node} committed {commits}");
+    }
+}
+
+#[test]
+fn the_adaptive_pull_does_not_flood_a_rejoining_node() {
+    // A node rejoins over 10 Mb/s links: the answers to its requests queue behind its
+    // history on the downlink, so a fixed timer asks again before they arrive.
+    let responses = |adaptive: Option<AdaptivePull>| {
+        let link = UplinkConfig {
+            buffer_bytes: Some(1_000_000),
+            ..UplinkConfig::new(10.0)
+        };
+        let mut config = SimulationConfig {
+            committee_size: 10,
+            duration_secs: 30,
+            uplink: Some(link.clone()),
+            downlink: Some(link),
+            crashes: vec![Crash {
+                node: 7,
+                at_secs: 2.0,
+                restart_after_secs: Some(15.0),
+            }],
+            ..Default::default()
+        };
+        config.replica_parameters.consensus = ConsensusProtocol::Mysticeti {
+            leader_count: NonZeroUsize::new(1).unwrap(),
+        };
+        config.replica_parameters.dag.build = BuildRule::Reactive;
+        config.replica_parameters.dag.sync = SyncParameters {
+            stream_backlog: true,
+            resubscribe_ms: Some(1000),
+            pull: Some(PullParameters {
+                timer_ms: 100,
+                adaptive,
+                ..Default::default()
+            }),
+        };
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+        result
+            .metrics
+            .iter()
+            .map(|metrics| metrics.message_bytes_sent(MessageKind::Response))
+            .sum::<u64>()
+    };
+    let fixed = responses(None);
+    let adaptive = responses(Some(AdaptivePull::default()));
+    assert!(
+        3 * adaptive < 2 * fixed,
+        "{adaptive} bytes of responses with the adaptive pull, {fixed} with the fixed timer"
+    );
+}
+
+#[test]
+fn the_adaptive_pull_keeps_a_lossy_network_live() {
+    let mut config = SimulationConfig {
+        committee_size: 10,
+        duration_secs: 20,
+        loss: Some(LossConfig::new(0.01)),
+        ..Default::default()
+    };
+    config.replica_parameters.dag.build = BuildRule::Reactive;
+    config.replica_parameters.dag.sync = SyncParameters {
+        stream_backlog: true,
+        resubscribe_ms: Some(1000),
+        pull: Some(PullParameters {
+            timer_ms: 100,
+            adaptive: Some(AdaptivePull::default()),
+            ..Default::default()
+        }),
+    };
+    let result = SimulationRunner::new(config).run().unwrap();
+    assert_eq!(result.outcome, Outcome::Pass);
+    // The stock fetcher commits a handful of leaders in this run (see the test above).
+    let commits = result.storages[0].iter_commits().count();
+    assert!(commits > 50, "{commits} commits");
 }

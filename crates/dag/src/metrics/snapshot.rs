@@ -12,7 +12,8 @@ use super::names::{
     BLOCK_LATENCY_S, BlockKind, COMMIT_TYPE_DIRECT_SKIP, COMMIT_TYPE_FAST_COMMIT,
     COMMIT_TYPE_INDIRECT_COMMIT_CERTIFICATE, COMMIT_TYPE_INDIRECT_COMMIT_WEAK,
     COMMIT_TYPE_INDIRECT_SKIP, COMMIT_TYPE_SLOW_COMMIT, COMMITTED_LEADERS_TOTAL, LABEL_AUTHORITY,
-    LABEL_COMMIT_TYPE, LABEL_KIND, LATENCY_S, LEADER_TIMEOUT_TOTAL,
+    LABEL_COMMIT_TYPE, LABEL_KIND, LATENCY_S, LEADER_TIMEOUT_TOTAL, MESSAGE_BYTES_SENT_TOTAL,
+    MessageKind,
 };
 use crate::authority::Authority;
 
@@ -37,6 +38,11 @@ pub struct MetricsSnapshot {
 impl MetricsSnapshot {
     pub(super) fn new(families: Vec<MetricFamily>) -> Self {
         Self { families }
+    }
+
+    /// Bytes of the messages of `kind` this replica sent, with their length frames.
+    pub fn message_bytes_sent(&self, kind: MessageKind) -> u64 {
+        self.scalar_value(MESSAGE_BYTES_SENT_TOTAL, &[(LABEL_KIND, kind.as_label())]) as u64
     }
 
     /// Number of leader timeouts observed by this replica.

@@ -1,8 +1,9 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! A node's uplink: every message it sends, to any peer, leaves through one queue at a fixed rate,
-//! cut into packets that each pay a framing overhead.
+//! A node's uplink and downlink: every message it sends, to any peer, leaves through one queue
+//! at a fixed rate, and every message it receives, from any peer, arrives through another; each
+//! is cut into packets that each pay a framing overhead.
 
 use std::{sync::Mutex, time::Duration};
 
@@ -10,6 +11,10 @@ use serde::{Deserialize, Serialize};
 
 /// Bytes of the length frame in front of each message on the wire.
 const LENGTH_FRAME: u64 = 4;
+
+/// A downlink has the fields of an uplink; its buffer is the bytes it queues before it drops
+/// datagrams (lossy links) or delays them (reliable links never drop).
+pub type DownlinkConfig = UplinkConfig;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct UplinkConfig {
@@ -96,6 +101,31 @@ impl Uplink {
         *free_at
     }
 
+    /// The packets a message encoded in `message_bytes` takes; with no config, the default
+    /// packet payload.
+    pub fn packets(&self, message_bytes: u64) -> u64 {
+        let payload = self
+            .config
+            .as_ref()
+            .map_or(defaults::packet_payload(), |config| config.packet_payload);
+        (message_bytes + LENGTH_FRAME).div_ceil(payload)
+    }
+
+    /// A message encoded in `message_bytes` reaches this downlink at `now`; the time its last
+    /// packet has been received. With `drop_when_full`, a message that finds the buffer full is
+    /// dropped (`None`).
+    pub fn receive(
+        &self,
+        now: Duration,
+        message_bytes: u64,
+        drop_when_full: bool,
+    ) -> Option<Duration> {
+        if drop_when_full && !self.wait(now).is_zero() {
+            return None;
+        }
+        Some(self.send(now, message_bytes))
+    }
+
     /// How long a sender must wait at `now` before the queue has room for another message:
     /// zero when it has room, or when the buffer is unbounded.
     pub fn wait(&self, now: Duration) -> Duration {
@@ -170,6 +200,21 @@ mod tests {
         let wait = uplink.wait(ms(0.0)).as_secs_f64() * 1e3;
         assert!((wait - (backlog - 20.0)).abs() < 1e-6, "wait {wait} ms");
         assert_eq!(uplink.wait(ms(backlog - 20.0)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_full_downlink_drops_datagrams_and_delays_reliable_messages() {
+        let config = UplinkConfig {
+            buffer_bytes: Some(20_000),
+            ..UplinkConfig::new(8.0)
+        };
+        let downlink = Uplink::new(Some(config.clone()));
+        let first = downlink
+            .receive(ms(0.0), 30_000, true)
+            .expect("an empty buffer takes it");
+        assert!(downlink.receive(ms(0.0), 1_000, true).is_none());
+        let reliable = downlink.receive(ms(0.0), 1_000, false).expect("reliable");
+        assert!(reliable > first);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::{fmt, num::NonZeroU64, time::Duration};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::latency::{ExponentialJitter, LatencyModel};
+use crate::loss::LossConfig;
 use crate::uplink::UplinkConfig;
 use dag::config::ImportExport;
 use replica::config::{LoadGeneratorConfig, ReplicaParameters};
@@ -83,6 +84,14 @@ pub struct SimulationConfig {
     /// unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uplink: Option<UplinkConfig>,
+    /// Every node's downlink: messages arrive at once when unset. With loss, a message that
+    /// finds its buffer full is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downlink: Option<UplinkConfig>,
+    /// Packet loss on every link, which then carries datagrams; links are FIFO and lossless
+    /// when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss: Option<LossConfig>,
     /// Nodes that crash during the run, and restart from their WAL if `restart_after_secs`
     /// is set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -105,6 +114,8 @@ impl Default for SimulationConfig {
             sample_interval_secs: None,
             record_events: false,
             uplink: None,
+            downlink: None,
+            loss: None,
             crashes: Vec::new(),
         }
     }

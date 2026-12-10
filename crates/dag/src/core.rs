@@ -22,6 +22,7 @@ use crate::{
     block::{Block, BlockReference, GENESIS_ROUND, RoundNumber, transaction::Transaction},
     block_store::{CommitData, OwnBlockData},
     committee::{Committee, Stake, StakeAggregator},
+    config::BuildRule,
     consensus::{CommittedSubDag, DagConsensus, LeaderStatus},
     context::Ctx,
     crypto::{CryptoEngine, CryptoVerifier},
@@ -32,6 +33,9 @@ use crate::{
     storage::{BlockReader, Storage},
     wal::{WalPosition, WalSyncer},
 };
+
+/// Most holders [`Core::pull_state`] names for one missing block.
+const PULL_HOLDERS: usize = 4;
 
 pub struct Core<C: Ctx, D: DagConsensus> {
     block_manager: BlockManager,
@@ -49,6 +53,7 @@ pub struct Core<C: Ctx, D: DagConsensus> {
     // todo - ugly, probably need to merge syncer and core
     recovered_committed_blocks: Option<HashSet<BlockReference>>,
     committer: D,
+    build: BuildRule,
 }
 
 /// One voting round watched for the fast commit quorum completing between two own
@@ -73,6 +78,21 @@ pub struct FastCommitWatch {
     /// Votes for the first leader of the round after the last decided one: the blocks two
     /// rounds after it.
     next_round_slot: WatchedVotingRound,
+}
+
+/// What the pull needs to know of the DAG.
+#[derive(Debug, Default, Clone)]
+pub struct PullState {
+    /// Each block referenced but not held, with the authors of the blocks waiting for it, most
+    /// recent first: they held it when they built on it.
+    pub missing: Vec<(BlockReference, Vec<Authority>)>,
+    /// Whether the node is behind: blocks of `f + 1` other authors lie two rounds or more above
+    /// its quorum round, so what it lacks is not in flight.
+    pub behind: bool,
+    /// The round of the lowest leader slot not yet decided.
+    pub lowest_undecided: RoundNumber,
+    /// The node's quorum round (its threshold clock).
+    pub quorum_round: RoundNumber,
 }
 
 #[derive(Debug)]
@@ -160,6 +180,7 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
             crypto,
             recovered_committed_blocks: Some(committed_blocks),
             committer,
+            build: BuildRule::Stock,
         };
 
         if !unprocessed_blocks.is_empty() {
@@ -397,6 +418,49 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
             .any(|block| aggregator.add(block.author(), &self.committee))
     }
 
+    pub fn pull_state(&self) -> PullState {
+        let mut missing = Vec::new();
+        for reference in self.block_manager.missing_blocks().iter().flatten() {
+            // Every author of a waiting block holds the missing one; the authors of the latest
+            // few suffice to rotate among, and a rejoining replica may have thousands waiting.
+            let mut holders = Vec::new();
+            for waiter in self.block_manager.waiting_on(reference).rev() {
+                if waiter.authority != self.authority && !holders.contains(&waiter.authority) {
+                    holders.push(waiter.authority);
+                    if holders.len() == PULL_HOLDERS {
+                        break;
+                    }
+                }
+            }
+            missing.push((*reference, holders));
+        }
+        missing.sort_by_key(|(reference, _)| (reference.round, reference.authority));
+
+        let clock = self.threshold_clock.get_round();
+        let mut highest: Vec<RoundNumber> = self
+            .committee
+            .authorities()
+            .map(|authority| self.block_reader().last_seen_by_authority(authority))
+            .collect();
+        for (slot, &round) in highest.iter_mut().zip(self.block_manager.highest_pending()) {
+            *slot = (*slot).max(round);
+        }
+        let validity = self.committee.total_stake() - self.quorum_threshold() + 1;
+        let mut ahead = StakeAggregator::new(validity);
+        let behind = self.committee.authorities().any(|authority| {
+            authority != self.authority
+                && highest[authority.index()] >= clock + 2
+                && ahead.add(authority, &self.committee)
+        });
+        let lowest_undecided = self.last_decided.map_or(0, |(round, _)| round) + 1;
+        PullState {
+            missing,
+            behind,
+            lowest_undecided,
+            quorum_round: clock,
+        }
+    }
+
     pub fn cleanup(&self) {
         const RETAIN_BELOW_COMMIT_ROUNDS: RoundNumber = 100;
 
@@ -427,25 +491,87 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
             .last_decided
             .map(|(round, _)| round)
             .unwrap_or(GENESIS_ROUND);
-        if quorum_round > last_decided_round.max(1) {
-            let leader_round = quorum_round - 1;
-            let filter = |a: &Authority| connected_authorities.contains(a);
-            match self.committer.get_leaders(leader_round) {
-                Some(leaders) => self
-                    .storage
-                    .block_reader()
-                    .all_blocks_exists_at_authority_round(leaders.filter(filter), leader_round),
-                None => self
-                    .storage
-                    .block_reader()
-                    .all_blocks_exists_at_authority_round(
-                        self.committee.authorities().filter(filter),
-                        leader_round,
-                    ),
-            }
-        } else {
-            false
+        if quorum_round <= last_decided_round.max(1) {
+            return false;
         }
+        let leader_round = quorum_round - 1;
+        let reader = self.storage.block_reader();
+        let connected = |a: &Authority| connected_authorities.contains(a);
+        let leaders: Vec<Authority> = match self.committer.get_leaders(leader_round) {
+            Some(leaders) => leaders.filter(connected).collect(),
+            None => self.committee.authorities().filter(connected).collect(),
+        };
+        match self.build {
+            BuildRule::Stock => {
+                reader.all_blocks_exists_at_authority_round(leaders.into_iter(), leader_round)
+            }
+            BuildRule::Reactive => {
+                self.others_ahead(quorum_round)
+                    || (self.leaders_held_or_passed(&leaders, leader_round)
+                        && self.votes_held(leader_round, last_decided_round))
+            }
+        }
+    }
+
+    /// Set when the replica builds before the round timeout.
+    pub fn set_build_rule(&mut self, build: BuildRule) {
+        self.build = build;
+    }
+
+    /// Whether f + 1 other authors (by stake) hold blocks of `round`: the replica is behind.
+    fn others_ahead(&self, round: RoundNumber) -> bool {
+        let validity = self.committee.total_stake() - self.quorum_threshold() + 1;
+        let mut ahead = StakeAggregator::new(validity);
+        self.committee.authorities().any(|authority| {
+            authority != self.authority
+                && self
+                    .block_reader()
+                    .block_exists_at_authority_round(authority, round)
+                && ahead.add(authority, &self.committee)
+        })
+    }
+
+    /// Whether every one of `leaders` has a block of `round` held, or a block above `round` but
+    /// none at it. A block is admitted with its causal history, which holds its author's
+    /// previous block, so such a leader built no block of `round`.
+    fn leaders_held_or_passed(&self, leaders: &[Authority], round: RoundNumber) -> bool {
+        let reader = self.block_reader();
+        leaders.iter().all(|&leader| {
+            reader.block_exists_at_authority_round(leader, round)
+                || reader.last_seen_by_authority(leader) > round
+        })
+    }
+
+    /// Whether every leader block of `leader_round - 1` the replica holds, of a slot above
+    /// `last_decided_round`, has votes from a quorum among the blocks of `leader_round`: the
+    /// wait of D6, which never waits for votes on a leader block not held.
+    fn votes_held(&self, leader_round: RoundNumber, last_decided_round: RoundNumber) -> bool {
+        let Some(voted_round) = leader_round.checked_sub(1) else {
+            return true;
+        };
+        if voted_round <= last_decided_round {
+            return true;
+        }
+        let reader = self.block_reader();
+        let leaders: Vec<Authority> = match self.committer.get_leaders(voted_round) {
+            Some(leaders) => leaders.collect(),
+            None => return true,
+        };
+        let held: Vec<BlockReference> = leaders
+            .into_iter()
+            .flat_map(|leader| reader.get_blocks_at_authority_round(leader, voted_round))
+            .map(|block| *block.reference())
+            .collect();
+        if held.is_empty() {
+            return true;
+        }
+        let voters = reader.get_blocks_by_round(leader_round);
+        held.iter().all(|leader| {
+            let mut votes = StakeAggregator::new(self.quorum_threshold());
+            voters.iter().any(|voter| {
+                voter.includes().contains(leader) && votes.add(voter.author(), &self.committee)
+            })
+        })
     }
 
     /// Durably record the committed sub-dags, then hand them back to the caller.

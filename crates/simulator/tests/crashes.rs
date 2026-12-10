@@ -127,3 +127,46 @@ fn one_down_isolates_its_node_whatever_its_index() {
     assert!(!topology.links(2, 3));
     assert!(topology.links(1, 3));
 }
+
+#[test]
+fn streaming_the_backlog_speeds_up_the_catch_up() {
+    // The time from the restart until the restarted node builds at the round node 0 reached.
+    let catch_up = |stream_backlog| {
+        let mut config = SimulationConfig {
+            committee_size: 4,
+            duration_secs: 40,
+            record_events: true,
+            crashes: vec![Crash {
+                node: 1,
+                at_secs: 5.0,
+                restart_after_secs: Some(25.0),
+            }],
+            ..Default::default()
+        };
+        config.replica_parameters.dag.sync.stream_backlog = stream_backlog;
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+        let up = 30_000_000_000;
+        let others = built(&result, 0);
+        built(&result, 1)
+            .into_iter()
+            .find(|&(round, t)| {
+                let reached = others
+                    .iter()
+                    .filter(|&&(_, t0)| t0 <= t)
+                    .map(|&(r, _)| r)
+                    .max();
+                t >= up && Some(round) >= reached
+            })
+            .map(|(_, t)| t - up)
+    };
+    // Stock streaming sends one batch of 10 blocks a round: after 25 s down, the node gains
+    // about 7 rounds a second and is still behind at the end of the run.
+    let stock = catch_up(false);
+    let backlog = catch_up(true).expect("with the backlog streamed, the node catches up");
+    assert!(
+        stock.is_none_or(|stock| 2 * backlog < stock),
+        "caught up {} ms after the restart with the backlog streamed, {stock:?} ns without",
+        backlog / 1_000_000,
+    );
+}

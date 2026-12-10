@@ -58,16 +58,19 @@ impl Equivocator {
         peer: usize,
     ) -> (Vec<NetworkMessage>, Option<NetworkMessage>) {
         match message {
-            NetworkMessage::Block(block) if self.is_leader_block(&block) => {
+            NetworkMessage::Block(block, sent_at) if self.is_leader_block(&block) => {
                 let twin = Self::twin(&block);
-                let reflected = NetworkMessage::Block(twin.clone());
+                let reflected = NetworkMessage::Block(twin.clone(), sent_at);
                 let (first, second) = if peer % 2 == 1 {
                     (twin, block)
                 } else {
                     (block, twin)
                 };
                 (
-                    vec![NetworkMessage::Block(first), NetworkMessage::Block(second)],
+                    vec![
+                        NetworkMessage::Block(first, sent_at),
+                        NetworkMessage::Block(second, sent_at),
+                    ],
                     Some(reflected),
                 )
             }
@@ -137,22 +140,29 @@ mod tests {
             messages
                 .iter()
                 .map(|message| match message {
-                    NetworkMessage::Block(block) => block.digest(),
+                    NetworkMessage::Block(block, _) => block.digest(),
                     other => panic!("unexpected {other:?}"),
                 })
                 .collect()
         };
 
-        let (to_even, reflected) = equivocator.rewrite(NetworkMessage::Block(original.clone()), 2);
+        let (to_even, reflected) = equivocator.rewrite(
+            NetworkMessage::Block(original.clone(), Default::default()),
+            2,
+        );
         assert_eq!(digests(&to_even), vec![original.digest(), twin_digest]);
         assert_eq!(digests(&[reflected.unwrap()]), vec![twin_digest]);
 
-        let (to_odd, reflected) = equivocator.rewrite(NetworkMessage::Block(original.clone()), 3);
+        let (to_odd, reflected) = equivocator.rewrite(
+            NetworkMessage::Block(original.clone(), Default::default()),
+            3,
+        );
         assert_eq!(digests(&to_odd), vec![twin_digest, original.digest()]);
         assert_eq!(digests(&[reflected.unwrap()]), vec![twin_digest]);
 
         // Blocks outside the leader slots and non-block messages pass through alone.
-        let (passed, reflected) = equivocator.rewrite(NetworkMessage::Block(block(1, 2)), 3);
+        let (passed, reflected) =
+            equivocator.rewrite(NetworkMessage::Block(block(1, 2), Default::default()), 3);
         assert_eq!(digests(&passed), vec![block(1, 2).digest()]);
         assert!(reflected.is_none());
         let (passed, reflected) = equivocator.rewrite(
