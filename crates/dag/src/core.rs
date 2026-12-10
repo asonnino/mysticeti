@@ -26,6 +26,7 @@ use crate::{
     context::Ctx,
     crypto::{CryptoEngine, CryptoVerifier},
     data::Data,
+    events::{BlockId, Event},
     metrics::Metrics,
     state::RecoveredState,
     storage::{BlockReader, Storage},
@@ -186,7 +187,13 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         let _timer = self.metrics.utilization_timer("Core::add_blocks");
         let processed = self.block_manager.add_blocks(blocks, &mut self.storage);
         let mut result = Vec::with_capacity(processed.len());
+        let time_ns = C::timestamp_utc().as_nanos() as u64;
         for (position, processed) in processed.into_iter() {
+            self.metrics.record_event(|| Event::Admitted {
+                node: self.authority,
+                block: BlockId::from(processed.reference()),
+                time_ns,
+            });
             self.threshold_clock
                 .add_block(*processed.reference(), &self.committee);
             self.pending
@@ -285,6 +292,12 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
                 block
             );
         }
+        self.metrics.record_event(|| Event::Built {
+            node: self.authority,
+            block: BlockId::from(block.reference()),
+            includes: block.includes().iter().map(BlockId::from).collect(),
+            time_ns,
+        });
         self.threshold_clock
             .add_block(*block.reference(), &self.committee);
         self.block_handler.handle_proposal(&block);
@@ -323,12 +336,18 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
 
     pub fn try_commit(&mut self) -> Vec<Data<Block>> {
         let metrics = &self.metrics;
+        let authority = self.authority;
+        let time_ns = C::timestamp_utc().as_nanos() as u64;
         let mut latest = self.last_decided;
         let sequence: Vec<_> = self
             .committer
             .try_commit(self.last_decided)
             .inspect(|leader| {
                 metrics.inc_decided_leaders(leader);
+                metrics.record_event(|| {
+                    Event::decided(authority, leader, time_ns)
+                        .expect("the committer yields decisions")
+                });
                 latest = Some((leader.round(), leader.authority()));
             })
             .filter_map(LeaderStatus::into_decided_block)

@@ -74,6 +74,10 @@ pub struct SimulationConfig {
     /// Snapshot every replica's metrics this often during the run (see docs/simulator.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_interval_secs: Option<NonZeroU64>,
+    /// Record every replica's events (blocks built and admitted, slots decided) into the
+    /// result, and into `events.ndjson` when the run writes an output directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_events: bool,
 }
 
 impl Default for SimulationConfig {
@@ -90,6 +94,7 @@ impl Default for SimulationConfig {
             load_generator: Some(LoadGeneratorConfig::new_for_test()),
             equivocating_leaders: Vec::new(),
             sample_interval_secs: None,
+            record_events: false,
         }
     }
 }

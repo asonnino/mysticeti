@@ -12,7 +12,7 @@ use crate::{
     consensus::DagConsensus,
     context::{Ctx, ctx_select},
     core::core_thread::CoreDispatch,
-    metrics::{Metrics, SyncRequestFulfilled},
+    metrics::{MessageKind, Metrics, SyncRequestFulfilled},
     sync::{
         net_sync::{self, NetworkSyncerInner},
         network::NetworkMessage,
@@ -88,16 +88,21 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             let stored_block = self.inner.block_reader.get_block(reference);
             let found = stored_block.is_some();
             match stored_block {
-                Some(block) => self.sender.send(NetworkMessage::Block(block)).await.ok()?,
+                Some(block) => {
+                    let message = NetworkMessage::Block(block);
+                    self.metrics
+                        .observe_message_sent(MessageKind::Response, &message);
+                    self.sender.send(message).await.ok()?
+                }
                 None => missing.push(reference),
             }
             self.metrics
                 .inc_block_sync_requests_received(peer, SyncRequestFulfilled::from(found));
         }
-        self.sender
-            .send(NetworkMessage::BlockNotFound(missing))
-            .await
-            .ok()
+        let message = NetworkMessage::BlockNotFound(missing);
+        self.metrics
+            .observe_message_sent(MessageKind::NotFound, &message);
+        self.sender.send(message).await.ok()
     }
 
     pub async fn disseminate_own_blocks(&mut self, round: RoundNumber) {
@@ -111,6 +116,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             self.inner.clone(),
             round,
             self.parameters.batch_size,
+            self.metrics.clone(),
         ));
         self.own_blocks = Some(handle);
     }
@@ -120,13 +126,16 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
         inner: Arc<NetworkSyncerInner<C, D>>,
         mut round: RoundNumber,
         batch_size: usize,
+        metrics: Arc<Metrics>,
     ) -> Option<()> {
         loop {
             let notified = inner.notify.notified();
             let blocks = inner.block_reader.get_own_blocks(round, batch_size);
             for block in blocks {
                 round = block.round();
-                to.send(NetworkMessage::Block(block)).await.ok()?;
+                let message = NetworkMessage::Block(block);
+                metrics.observe_message_sent(MessageKind::Push, &message);
+                to.send(message).await.ok()?;
             }
             notified.await
         }
@@ -145,6 +154,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             author,
             self.parameters.batch_size,
             self.parameters.stream_interval,
+            self.metrics.clone(),
         ));
         self.other_blocks.push(handle);
     }
@@ -156,6 +166,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
         author: Authority,
         batch_size: usize,
         stream_interval: Duration,
+        metrics: Arc<Metrics>,
     ) -> Option<()> {
         loop {
             let blocks = inner
@@ -163,7 +174,9 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                 .get_others_blocks(round, author, batch_size);
             for block in blocks {
                 round = block.round();
-                to.send(NetworkMessage::Block(block)).await.ok()?;
+                let message = NetworkMessage::Block(block);
+                metrics.observe_message_sent(MessageKind::Relay, &message);
+                to.send(message).await.ok()?;
             }
             C::sleep(stream_interval).await;
         }
@@ -303,6 +316,8 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                 break;
             };
             let message = NetworkMessage::RequestBlocks(chunks.to_vec());
+            self.metrics
+                .observe_message_sent(MessageKind::Request, &message);
             permit.send(message);
 
             self.metrics.inc_block_sync_requests_sent(peer);

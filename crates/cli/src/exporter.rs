@@ -21,6 +21,9 @@
 //! - `<output_dir>/<run>/`[`DAG_FILE`] — opt-in committed sub-DAG dump (one JSON
 //!   line per commit, `{"authority": …, "commit": …}`). Written by
 //!   [`Exporter::write_commit_log`] from the storages embedded in [`RunResult`].
+//! - `<output_dir>/<run>/`[`EVENTS_FILE`] — every replica's events (blocks built and
+//!   admitted, slots decided), one JSON line each, in the order recorded. Written when the
+//!   simulator's `record_events` is set.
 //!
 //! `<run>` is the per-run subdirectory: in single-run invocations it collapses to
 //! `output_dir` itself; in multi-run suites it's the run's `name` (sanitised) or its
@@ -39,6 +42,7 @@ use std::{
 
 use dag::{
     authority::Authority,
+    events::Event,
     metrics::MetricsSnapshot,
     storage::{CommitData, Storage},
 };
@@ -52,6 +56,7 @@ use tempfile::NamedTempFile;
 const CONFIG_FILE: &str = "config.yaml";
 const META_FILE: &str = "meta.yaml";
 const DAG_FILE: &str = "dag.ndjson";
+const EVENTS_FILE: &str = "events.ndjson";
 const SAMPLES_DIR: &str = "samples";
 const TRACING_LOG_FILE: &str = "tracing.log";
 
@@ -217,6 +222,24 @@ impl Exporter {
                     serde_json::to_writer(&mut *writer, &record).map_err(std::io::Error::other)?;
                     writeln!(writer)?;
                 }
+            }
+            Ok(())
+        })
+    }
+
+    /// Write `events`, one JSON line each, to `<output_dir>/<run>/events.ndjson`.
+    pub fn write_events(
+        &self,
+        events: &[Event],
+        index: usize,
+        total: usize,
+        name: Option<&str>,
+    ) -> Result<()> {
+        let dir = self.create_run_dir(index, total, name)?;
+        Self::write_atomic(&dir, EVENTS_FILE, |writer| {
+            for event in events {
+                serde_json::to_writer(&mut *writer, event).map_err(std::io::Error::other)?;
+                writeln!(writer)?;
             }
             Ok(())
         })

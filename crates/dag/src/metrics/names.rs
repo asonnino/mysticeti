@@ -19,6 +19,8 @@ pub const SUBMITTED_TRANSACTIONS: &str = "submitted_transactions";
 pub const MISSING_BLOCKS: &str = "missing_blocks";
 pub const BLOCK_SYNC_REQUESTS_SENT: &str = "block_sync_requests_sent";
 pub const BLOCK_SYNC_REQUESTS_RECEIVED: &str = "block_sync_requests_received";
+pub const MESSAGES_SENT_TOTAL: &str = "messages_sent_total";
+pub const MESSAGE_BYTES_SENT_TOTAL: &str = "message_bytes_sent_total";
 pub const BLOCK_STORE_LOADED_BLOCKS: &str = "block_store_loaded_blocks";
 pub const BLOCK_STORE_UNLOADED_BLOCKS: &str = "block_store_unloaded_blocks";
 pub const BLOCK_STORE_ENTRIES: &str = "block_store_entries";
@@ -70,6 +72,47 @@ impl SyncRequestFulfilled {
 impl From<bool> for SyncRequestFulfilled {
     fn from(found: bool) -> Self {
         if found { Self::Found } else { Self::Missing }
+    }
+}
+
+/// Why a message was sent, recorded in the `kind` label of `messages_sent_total` and
+/// `message_bytes_sent_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MessageKind {
+    /// A subscription to a peer's own blocks.
+    Subscribe,
+    /// One of the sender's own blocks, streamed to a subscriber.
+    Push,
+    /// A block of another author, streamed to a peer that lacks it.
+    Relay,
+    /// A request for blocks.
+    Request,
+    /// A requested block.
+    Response,
+    /// The requested blocks the sender does not hold.
+    NotFound,
+}
+
+impl MessageKind {
+    pub const ALL: [Self; 6] = [
+        Self::Subscribe,
+        Self::Push,
+        Self::Relay,
+        Self::Request,
+        Self::Response,
+        Self::NotFound,
+    ];
+
+    /// Canonical string used in the Prometheus `kind` label.
+    pub fn as_label(&self) -> &'static str {
+        match self {
+            Self::Subscribe => "subscribe",
+            Self::Push => "push",
+            Self::Relay => "relay",
+            Self::Request => "request",
+            Self::Response => "response",
+            Self::NotFound => "not-found",
+        }
     }
 }
 

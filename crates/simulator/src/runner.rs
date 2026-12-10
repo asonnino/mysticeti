@@ -16,6 +16,7 @@ use dag::{
     consensus::CommittedSubDag,
     context::Ctx,
     core::syncer::Syncer,
+    events::EventLog,
     metrics::Metrics,
     storage::Storage,
 };
@@ -94,6 +95,8 @@ struct SimulationState {
     replicas: Vec<ReplicaHandle<SimulatorContext>>,
     /// Each replica's live metrics, read by the in-run sampler.
     metrics: Vec<Arc<Metrics>>,
+    /// Every replica's events, when the config records them.
+    events: Option<Arc<EventLog>>,
     /// JoinHandles for any load generators we started, so they stay alive for the duration
     /// of the simulation.
     _load_generators: Vec<JoinHandle<()>>,
@@ -118,7 +121,8 @@ impl SimulatedNetwork {
         let public_config = PublicReplicaConfig::new_for_tests(commit_consumers.len());
         let latency = LatencyModel::default();
         let (network, replicas, _, _) =
-            SimulationState::build_replicas(public_config, latency, None, commit_consumers).await;
+            SimulationState::build_replicas(public_config, latency, None, commit_consumers, None)
+                .await;
         network.connect_all().await;
         (network, replicas)
     }
@@ -133,6 +137,7 @@ impl SimulationState {
         latency: LatencyModel,
         load_generator: Option<LoadGeneratorConfig>,
         commit_consumers: Vec<Option<mpsc::Sender<CommittedSubDag>>>,
+        events: Option<Arc<EventLog>>,
     ) -> (
         SimulatedNetwork,
         Vec<ReplicaHandle<SimulatorContext>>,
@@ -162,6 +167,9 @@ impl SimulationState {
             let authority = Authority::from(i);
             let metrics =
                 Metrics::new_for_test_with_latency_buckets(committee_size, &latency_buckets);
+            if let Some(events) = &events {
+                metrics.set_event_sink(events.clone());
+            }
             metrics_handles.push(metrics.clone());
             let mut builder = ReplicaBuilder::new(authority, public_config.clone(), private_config)
                 .with_storage(StorageKind::Ephemeral)
@@ -193,11 +201,13 @@ impl SimulationState {
             .to_protocol(&public_config.committee())
             .expect("invalid consensus protocol");
         let commit_consumers = vec![None; config.committee_size];
+        let events = config.record_events.then(|| Arc::new(EventLog::default()));
         let (network, replicas, load_generators, metrics) = Self::build_replicas(
             public_config,
             config.latency.clone(),
             config.load_generator.clone(),
             commit_consumers,
+            events.clone(),
         )
         .await;
         // Connections are only wired in `apply_topology`, so the shim sees every link.
@@ -214,6 +224,7 @@ impl SimulationState {
             network,
             replicas,
             metrics,
+            events,
             _load_generators: load_generators,
         }
     }
@@ -286,7 +297,10 @@ impl SimulationState {
 
     async fn collect_result(self) -> io::Result<RunResult<SimulationConfig>> {
         let Self {
-            config, replicas, ..
+            config,
+            replicas,
+            events,
+            ..
         } = self;
         let duration = config.duration();
         let syncers: Vec<Syncer<SimulatorContext, Committer>> =
@@ -297,12 +311,10 @@ impl SimulationState {
             .collect();
         let storages: Vec<Storage> = syncers.into_iter().map(Syncer::into_storage).collect();
 
-        Ok(RunResult::new(
-            metrics,
-            storages,
-            config,
-            duration,
-            RunKind::Simulation,
-        ))
+        let events = events.map(|log| log.take()).unwrap_or_default();
+        Ok(
+            RunResult::new(metrics, storages, config, duration, RunKind::Simulation)
+                .with_events(events),
+        )
     }
 }

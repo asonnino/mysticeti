@@ -18,7 +18,8 @@ use super::names::{
     COMMITTED_LEADERS_TOTAL, CORE_LOCK_DEQUEUED, CORE_LOCK_ENQUEUED, CORE_LOCK_UTIL,
     GLOBAL_IN_MEMORY_BLOCKS, GLOBAL_IN_MEMORY_BLOCKS_BYTES, INTER_BLOCK_LATENCY_S, LABEL_AUTHORITY,
     LABEL_COMMIT_TYPE, LABEL_FULFILLED, LABEL_KIND, LABEL_PROC, LATENCY_S, LATENCY_SQUARED_S,
-    LEADER_TIMEOUT_TOTAL, MISSING_BLOCKS, SUBMITTED_TRANSACTIONS, UTILIZATION_TIMER, WAL_MAPPINGS,
+    LEADER_TIMEOUT_TOTAL, MESSAGE_BYTES_SENT_TOTAL, MESSAGES_SENT_TOTAL, MISSING_BLOCKS,
+    MessageKind, SUBMITTED_TRANSACTIONS, UTILIZATION_TIMER, WAL_MAPPINGS,
 };
 use crate::authority::Authority;
 
@@ -84,6 +85,11 @@ pub(super) struct CoarseMetrics {
 
     pub utilization_timer: IntCounterVec,
     pub submitted_transactions: IntCounter,
+
+    /// Messages and their bytes sent, indexed as [`MessageKind::ALL`]. Resolved once here so
+    /// sending neither allocates nor hashes label values.
+    pub messages_sent: Vec<IntCounter>,
+    pub message_bytes_sent: Vec<IntCounter>,
 }
 
 impl CoarseMetrics {
@@ -133,7 +139,23 @@ impl CoarseMetrics {
             latency_squared_s: block_latency_squared_s.with_label_values(&[kind.as_label()]),
         };
 
+        let by_kind = |name: &str, help: &str| {
+            let vec = register_int_counter_vec_with_registry!(name, help, &[LABEL_KIND], registry)
+                .unwrap();
+            MessageKind::ALL
+                .iter()
+                .map(|kind| vec.with_label_values(&[kind.as_label()]))
+                .collect::<Vec<_>>()
+        };
+        let messages_sent = by_kind(MESSAGES_SENT_TOTAL, "Messages sent, by kind");
+        let message_bytes_sent = by_kind(
+            MESSAGE_BYTES_SENT_TOTAL,
+            "Bytes of messages sent, by kind, with a 4 B length frame each",
+        );
+
         let metrics = Self {
+            messages_sent,
+            message_bytes_sent,
             benchmark_duration: register_int_counter_with_registry!(
                 BENCHMARK_DURATION,
                 "Duration of the benchmark",

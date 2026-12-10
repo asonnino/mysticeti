@@ -19,7 +19,7 @@ use crate::{
         syncer::{Syncer, SyncerSignals},
     },
     crypto::CryptoVerifier,
-    metrics::Metrics,
+    metrics::{MessageKind, Metrics},
     storage::BlockReader,
     sync::{
         network::{Connection, Network, NetworkMessage},
@@ -188,11 +188,9 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
         let last_seen = inner
             .block_reader
             .last_seen_by_authority(Authority::from(connection.peer_id));
-        connection
-            .sender
-            .send(NetworkMessage::SubscribeOwnFrom(last_seen))
-            .await
-            .ok()?;
+        let subscribe = NetworkMessage::SubscribeOwnFrom(last_seen);
+        metrics.observe_message_sent(MessageKind::Subscribe, &subscribe);
+        connection.sender.send(subscribe).await.ok()?;
 
         let mut disseminator = BlockDisseminator::new(
             connection.sender.clone(),

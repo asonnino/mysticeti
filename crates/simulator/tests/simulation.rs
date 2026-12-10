@@ -10,6 +10,7 @@ use std::{
 use consensus::protocol::ConsensusProtocol;
 use dag::authority::Authority;
 use dag::config::ImportExport;
+use dag::events::Event;
 use dag::metrics::{BlockKind, MetricsSnapshot};
 use dag::test_util::committee;
 use indoc::indoc;
@@ -125,6 +126,67 @@ fn sampling_snapshots_without_changing_the_run() {
         );
         let streams = [sampled.iter_commits(), unsampled.iter_commits()];
         assert_eq!(Outcome::from(streams.into_iter()), Outcome::Pass);
+    }
+}
+
+#[test]
+fn recording_events_without_changing_the_run() {
+    let run = |record_events| {
+        let config = SimulationConfig {
+            duration_secs: 5,
+            record_events,
+            ..Default::default()
+        };
+        SimulationRunner::new(config).run().unwrap()
+    };
+    let plain = run(false);
+    assert!(plain.events.is_empty());
+    let recorded = run(true);
+    let commits = |result: &replica::result::RunResult<SimulationConfig>| -> Vec<usize> {
+        result
+            .storages
+            .iter()
+            .map(|storage| storage.iter_commits().count())
+            .collect()
+    };
+    assert_eq!(commits(&recorded), commits(&plain));
+
+    let built: std::collections::HashSet<_> = recorded
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Built { block, .. } => Some(block.clone()),
+            _ => None,
+        })
+        .collect();
+    for (node, committed) in commits(&recorded).into_iter().enumerate() {
+        let node = Authority::from(node);
+        let mine = || {
+            recorded.events.iter().filter(move |event| match event {
+                Event::Built { node: n, .. }
+                | Event::Admitted { node: n, .. }
+                | Event::Decided { node: n, .. } => *n == node,
+            })
+        };
+        // Every slot committed is decided once, and its block was built.
+        let decided_commits: Vec<_> = mine()
+            .filter_map(|event| match event {
+                Event::Decided { block, .. } => block.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(decided_commits.len(), committed, "node {node}");
+        assert!(decided_commits.iter().all(|block| built.contains(block)));
+        // The node admits blocks of other authors, each only once.
+        let admitted: Vec<_> = mine()
+            .filter_map(|event| match event {
+                Event::Admitted { block, .. } if block.author != node => Some(block.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!admitted.is_empty(), "node {node}");
+        let distinct: std::collections::HashSet<_> = admitted.iter().collect();
+        assert_eq!(distinct.len(), admitted.len(), "node {node}");
     }
 }
 

@@ -12,6 +12,7 @@ pub mod config;
 pub mod consensus;
 pub mod context;
 pub mod core;
+pub mod events;
 pub mod metrics;
 pub(crate) use storage::state;
 pub mod storage;
