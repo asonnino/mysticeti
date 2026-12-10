@@ -32,7 +32,7 @@ use ::serde::{Deserialize, Serialize};
 use eyre::{bail, ensure};
 
 use self::{
-    data::Data,
+    data::{Data, Encode},
     transaction::{Transaction, TransactionLocator},
 };
 use crate::crypto::{BlockDigest, CryptoEngine, CryptoVerifier, SignatureBytes};
@@ -118,9 +118,9 @@ pub const GENESIS_ROUND: RoundNumber = 0;
 /// A block in the DAG. Contains references to prior-round blocks, a batch of transactions, and a
 /// signature from the proposing authority.
 ///
-/// **Invariant:** adding or removing fields requires updating [`CryptoEngine::sign`] and
-/// [`Block::verify`].
-#[derive(Clone, Serialize, Deserialize)]
+/// **Invariant:** adding or removing fields requires updating [`CryptoEngine::sign`],
+/// [`Block::verify`] and the encoding ([`Encode`]).
+#[derive(Clone)]
 pub struct Block {
     /// The `(authority, round, digest)` triple that uniquely identifies this block. The digest
     /// covers all other fields including the signature (see [`BlockDigest::with_signature`]).
@@ -147,6 +147,115 @@ pub struct Block {
 
     /// Signature over the block content by the proposing authority.
     signature: SignatureBytes,
+}
+
+/// The fields every block has, in their encoded order.
+#[derive(Serialize)]
+struct Fields<'a> {
+    reference: &'a BlockReference,
+    includes: &'a [BlockReference],
+    transactions: &'a [Transaction],
+    timestamp_ns: u64,
+    signature: &'a SignatureBytes,
+}
+
+/// [`Fields`], decoded.
+#[derive(Deserialize)]
+struct OwnedFields {
+    reference: BlockReference,
+    includes: Vec<BlockReference>,
+    transactions: Vec<Transaction>,
+    timestamp_ns: u64,
+    signature: SignatureBytes,
+}
+
+/// The claims and the window bitmap, encoded after [`Fields`] only when one is not empty.
+#[derive(Serialize, Deserialize)]
+struct Extension {
+    claims: Vec<BlockReference>,
+    window: Vec<u8>,
+}
+
+/// The bincode options of `bincode::serialize`, with trailing bytes allowed or not.
+fn options() -> impl bincode::Options {
+    use bincode::Options;
+    bincode::DefaultOptions::new().with_fixint_encoding()
+}
+
+impl Block {
+    /// The length of the block encoded at the start of `bytes`, which are zero after it (a block
+    /// decoded from coded symbols, padded to a whole number of fragments).
+    pub fn padded_len(bytes: &[u8]) -> bincode::Result<usize> {
+        use bincode::Options;
+        let padding = |rest: &[u8]| rest.iter().all(|b| *b == 0);
+        let mut rest = bytes;
+        let _: OwnedFields = options()
+            .allow_trailing_bytes()
+            .deserialize_from(&mut rest)?;
+        if !padding(rest) {
+            let extension: Extension = options()
+                .allow_trailing_bytes()
+                .deserialize_from(&mut rest)?;
+            if (extension.claims.is_empty() && extension.window.is_empty()) || !padding(rest) {
+                return Err(Box::new(bincode::ErrorKind::Custom(
+                    "not a zero-padded block".into(),
+                )));
+            }
+        }
+        Ok(bytes.len() - rest.len())
+    }
+}
+
+/// A block whose claims and window are both empty encodes exactly as a block without them, so
+/// the stock design keeps its block format; any other block appends an [`Extension`].
+impl Encode for Block {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = bincode::serialize(&Fields {
+            reference: &self.reference,
+            includes: &self.includes,
+            transactions: &self.transactions,
+            timestamp_ns: self.timestamp_ns,
+            signature: &self.signature,
+        })
+        .expect("Serialization should not fail");
+        if self.has_extension() {
+            bincode::serialize_into(&mut bytes, &(&self.claims, &self.window))
+                .expect("Serialization should not fail");
+        }
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> bincode::Result<Self> {
+        use bincode::Options;
+        let mut rest = bytes;
+        let fields: OwnedFields = options()
+            .allow_trailing_bytes()
+            .deserialize_from(&mut rest)?;
+        let Extension { claims, window } = if rest.is_empty() {
+            Extension {
+                claims: vec![],
+                window: vec![],
+            }
+        } else {
+            let extension: Extension = options().reject_trailing_bytes().deserialize(rest)?;
+            if extension.claims.is_empty() && extension.window.is_empty() {
+                // One encoding per block: an empty extension is not written.
+                return Err(Box::new(bincode::ErrorKind::Custom(
+                    "empty block extension".into(),
+                )));
+            }
+            extension
+        };
+        Ok(Self {
+            reference: fields.reference,
+            includes: fields.includes,
+            claims,
+            window,
+            transactions: fields.transactions,
+            timestamp_ns: fields.timestamp_ns,
+            signature: fields.signature,
+        })
+    }
 }
 
 impl Block {
@@ -325,6 +434,11 @@ impl Block {
     /// Blocks from earlier rounds that this block references.
     pub fn includes(&self) -> &Vec<BlockReference> {
         &self.includes
+    }
+
+    /// Whether the block carries claims or a window bitmap, which the stock block format lacks.
+    pub fn has_extension(&self) -> bool {
+        !self.claims.is_empty() || !self.window.is_empty()
     }
 
     /// The leader blocks this block claims are certified.
@@ -537,6 +651,66 @@ pub(crate) mod test {
                 .verify(&committee, 3, &crypto.verifier(), KPARTIAL)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_block_without_claims_or_window_keeps_the_stock_format() {
+        use bincode::Options;
+        let crypto = CryptoEngine::enabled(crate::crypto::Signer::dummy());
+        let includes: Vec<_> = (0..3).map(|a| BlockReference::new_test(a, 0)).collect();
+        let transactions = vec![Transaction::new(vec![7u8; 9].into())];
+        let block = |claims, window| {
+            Block::new(
+                Authority::new(0),
+                1,
+                includes.clone(),
+                claims,
+                window,
+                transactions.clone(),
+                5,
+                &crypto,
+            )
+        };
+        // The stock block is its fields and nothing after them.
+        let stock = Data::new(block(vec![], vec![]));
+        let fields: OwnedFields = options()
+            .reject_trailing_bytes()
+            .deserialize(stock.serialized_bytes())
+            .expect("the stock encoding is the fields alone");
+        assert_eq!(fields.reference, *stock.reference());
+        // Claims or a window alone each add the extension, and both decode back.
+        for (claims, window) in [
+            (vec![BlockReference::new_test(1, 0)], vec![]),
+            (vec![], vec![1, 1, 0]),
+        ] {
+            let extended = Data::new(block(claims.clone(), window.clone()));
+            assert!(extended.serialized_bytes().len() > stock.serialized_bytes().len());
+            let decoded = Data::<Block>::from_bytes(extended.serialized_bytes().clone())
+                .expect("an extended block decodes");
+            assert_eq!(decoded.claims(), claims.as_slice());
+            assert_eq!(decoded.window_bytes(), window.as_slice());
+            assert_eq!(decoded.reference(), extended.reference());
+            // Zero padding after it is cut off.
+            let mut padded = extended.serialized_bytes().to_vec();
+            padded.extend([0; 40]);
+            assert_eq!(
+                Block::padded_len(&padded).unwrap(),
+                extended.serialized_bytes().len()
+            );
+        }
+        // An empty extension, or bytes after the extension, are not a block.
+        let mut empty = stock.serialized_bytes().to_vec();
+        bincode::serialize_into(
+            &mut empty,
+            &(Vec::<BlockReference>::new(), Vec::<u8>::new()),
+        )
+        .unwrap();
+        assert!(Block::decode(&empty).is_err());
+        let mut trailing = Data::new(block(vec![], vec![1]))
+            .serialized_bytes()
+            .to_vec();
+        trailing.push(0);
+        assert!(Block::decode(&trailing).is_err());
     }
 
     #[test]

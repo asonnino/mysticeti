@@ -662,7 +662,7 @@ impl Decoder {
             ));
         }
         // A slot held nothing of whose every fragment is determined: the block, from its bytes
-        // (zero padded at the end, which deserializing ignores), cut into its fragments.
+        // (zero padded at the end, cut off), cut into its fragments.
         for (slot, mut parts) in found {
             parts.sort_by_key(|(index, ..)| *index);
             let count = self.by_slot.get(&slot).and_then(|symbols| {
@@ -682,11 +682,14 @@ impl Decoder {
             {
                 continue;
             }
-            let bytes: Vec<u8> = parts.iter().flat_map(|(_, data, _)| data.clone()).collect();
-            let Ok(block) = bincode::deserialize::<Block>(&bytes) else {
+            let mut bytes: Vec<u8> = parts.iter().flat_map(|(_, data, _)| data.clone()).collect();
+            let Ok(len) = Block::padded_len(&bytes) else {
                 continue;
             };
-            let block = Data::new(block);
+            bytes.truncate(len);
+            let Ok(block) = Data::<Block>::from_bytes(bytes.into()) else {
+                continue;
+            };
             if (block.author(), block.round()) != slot
                 || fragments::count(block.serialized_bytes().len()) != parts.len() as u16
             {

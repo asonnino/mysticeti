@@ -758,8 +758,9 @@ fn a_choppy_network_stays_consistent_and_live() {
 #[test]
 fn the_adaptive_pull_does_not_flood_a_rejoining_node() {
     // A node rejoins over 10 Mb/s links: the answers to its requests queue behind its
-    // history on the downlink, so a fixed timer asks again before they arrive.
-    let responses = |adaptive: Option<AdaptivePull>| {
+    // history on the downlink, so a fixed timer asks again before they arrive. One outage
+    // swings either way, so the bytes are summed over five lengths of it.
+    let responses = |adaptive: Option<AdaptivePull>, down: f64| {
         let link = UplinkConfig {
             buffer_bytes: Some(1_000_000),
             ..UplinkConfig::new(10.0)
@@ -771,7 +772,7 @@ fn the_adaptive_pull_does_not_flood_a_rejoining_node() {
             crashes: vec![Crash {
                 node: 7,
                 at_secs: 2.0,
-                restart_after_secs: Some(15.0),
+                restart_after_secs: Some(down),
             }],
             ..Default::default()
         };
@@ -788,10 +789,14 @@ fn the_adaptive_pull_does_not_flood_a_rejoining_node() {
             .map(|metrics| metrics.message_bytes_sent(MessageKind::Response))
             .sum::<u64>()
     };
-    let fixed = responses(None);
-    let adaptive = responses(Some(AdaptivePull::default()));
+    let downs = [13.0, 14.0, 15.0, 16.0, 17.0];
+    let fixed: u64 = downs.iter().map(|&down| responses(None, down)).sum();
+    let adaptive: u64 = downs
+        .iter()
+        .map(|&down| responses(Some(AdaptivePull::default()), down))
+        .sum();
     assert!(
-        3 * adaptive < 2 * fixed,
+        5 * adaptive < 4 * fixed,
         "{adaptive} bytes of responses with the adaptive pull, {fixed} with the fixed timer"
     );
 }

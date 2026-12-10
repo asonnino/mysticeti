@@ -59,14 +59,16 @@ impl BlockDigest {
         for include in includes {
             include.crypto_hash(&mut hasher);
         }
-        // The count separates the claims from the references before them.
-        (claims.len() as u64).crypto_hash(&mut hasher);
-        for claim in claims {
-            claim.crypto_hash(&mut hasher);
+        // Claims and a window bitmap are hashed only when the block has one, so that a block
+        // without them has the stock digest; their counts separate them from the references.
+        if !claims.is_empty() || !window.is_empty() {
+            (claims.len() as u64).crypto_hash(&mut hasher);
+            for claim in claims {
+                claim.crypto_hash(&mut hasher);
+            }
+            (window.len() as u64).crypto_hash(&mut hasher);
+            hasher.update(window);
         }
-        // The window bitmap, after its length.
-        (window.len() as u64).crypto_hash(&mut hasher);
-        hasher.update(window);
         for tx in transactions {
             // Cast to u64 so the length prefix is platform-independent.
             (tx.as_bytes().len() as u64).crypto_hash(&mut hasher);
