@@ -899,6 +899,7 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
                     let serialized =
                         bincode::serialize(&transactions).expect("Payload serialization failed");
                     let position = self.storage.write_payload(&serialized);
+                    self.block_handler.requeue_transactions(transactions.len());
                     self.pending
                         .push_back((position, MetaStatement::Payload(transactions)));
                 }

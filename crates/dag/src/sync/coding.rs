@@ -27,11 +27,12 @@
 //! only the XOR of bytes is skipped, which the simulator does not need.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
 use minibytes::Bytes;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
@@ -298,7 +299,6 @@ pub fn poisson_q999(mean: f64) -> u64 {
 }
 
 struct Stored {
-    top: RoundNumber,
     slots: Vec<(Slot, u16)>,
     seed: u64,
     payload: Payload,
@@ -323,10 +323,15 @@ enum Held<'a> {
 /// The symbols a node received and the blocks it holds whole in recent rounds, for decoding.
 pub struct Decoder {
     n: usize,
-    symbols: Vec<Stored>,
-    /// For each slot, the indices of the symbols covering it.
-    by_slot: HashMap<Slot, Vec<usize>>,
-    whole: HashMap<Slot, Vec<Data<Block>>>,
+    /// The symbols held, by an identifier given in the order they came.
+    symbols: FxHashMap<usize, Stored>,
+    next: usize,
+    /// The identifiers of the symbols held, by their top round.
+    by_top: BTreeMap<RoundNumber, Vec<usize>>,
+    /// For each slot, the identifiers of the symbols covering it, in the order they came.
+    by_slot: FxHashMap<Slot, Vec<usize>>,
+    /// The blocks held whole, by round and then author.
+    whole: BTreeMap<(RoundNumber, Authority), Vec<Data<Block>>>,
     /// The slots symbols cover at which no block is noted or found stored.
     absent: BTreeSet<Slot>,
     /// Fragments decoded, counted.
@@ -337,9 +342,11 @@ impl Decoder {
     pub fn new(n: usize) -> Self {
         Self {
             n,
-            symbols: Vec::new(),
-            by_slot: HashMap::new(),
-            whole: HashMap::new(),
+            symbols: FxHashMap::default(),
+            next: 0,
+            by_top: BTreeMap::new(),
+            by_slot: FxHashMap::default(),
+            whole: BTreeMap::new(),
             absent: BTreeSet::new(),
             decoded: 0,
         }
@@ -349,7 +356,7 @@ impl Decoder {
     pub fn note_whole(&mut self, block: &Data<Block>) {
         let held = self
             .whole
-            .entry((block.author(), block.round()))
+            .entry((block.round(), block.author()))
             .or_default();
         if !held.iter().any(|b| b.reference() == block.reference()) {
             held.push(block.clone());
@@ -365,17 +372,22 @@ impl Decoder {
     /// Whether the block of `reference` is noted as held whole.
     pub fn holds(&self, reference: &BlockReference) -> bool {
         self.whole
-            .get(&(reference.authority, reference.round))
+            .get(&(reference.round, reference.authority))
             .is_some_and(|held| held.iter().any(|b| b.reference() == reference))
     }
 
-    /// The blocks held whole at rounds `from..=to`.
+    /// The blocks held whole at rounds `from..=to`, by reference.
     pub fn whole_between(&self, from: RoundNumber, to: RoundNumber) -> Vec<Data<Block>> {
-        self.whole
-            .iter()
-            .filter(|((_, round), _)| (from..=to).contains(round))
-            .flat_map(|(_, blocks)| blocks.iter().cloned())
-            .collect()
+        let mut out = Vec::new();
+        for ((round, _), blocks) in self.whole.range((from, Authority::default())..) {
+            if *round > to {
+                break;
+            }
+            let start = out.len();
+            out.extend(blocks.iter().cloned());
+            out[start..].sort_unstable_by_key(|block: &Data<Block>| block.reference().digest);
+        }
+        out
     }
 
     /// Keep `symbol`, sent by `from`; false if it is malformed.
@@ -389,18 +401,19 @@ impl Decoder {
             return false;
         }
         if self.symbols.len() >= MAX_SYMBOLS {
-            let lowest = self.symbols.iter().map(|s| s.top).min().unwrap_or(0);
+            let lowest = self.by_top.keys().next().copied().unwrap_or(0);
             self.prune_below(lowest + 1);
         }
-        let index = self.symbols.len();
+        let index = self.next;
+        self.next += 1;
+        self.by_top.entry(symbol.top).or_default().push(index);
         for (slot, _) in &slots {
             self.by_slot.entry(*slot).or_default().push(index);
-            if !self.whole.contains_key(slot) {
+            if !self.whole.contains_key(&(slot.1, slot.0)) {
                 self.absent.insert(*slot);
             }
         }
-        self.symbols.push(Stored {
-            top: symbol.top,
+        self.symbols.insert(index, Stored {
             slots,
             seed: symbol.seed,
             payload: symbol.payload,
@@ -411,19 +424,34 @@ impl Decoder {
 
     /// Forget the symbols and blocks below `round`.
     pub fn prune_below(&mut self, round: RoundNumber) {
-        self.whole.retain(|(_, r), _| *r >= round);
-        self.absent.retain(|(_, r)| *r >= round);
-        if self.symbols.iter().all(|s| s.top >= round) {
-            return;
+        while let Some(entry) = self.whole.first_entry()
+            && entry.key().0 < round
+        {
+            entry.remove();
         }
-        let symbols = std::mem::take(&mut self.symbols);
-        self.by_slot.clear();
-        for symbol in symbols.into_iter().filter(|s| s.top >= round) {
-            let index = self.symbols.len();
+        self.absent.retain(|(_, r)| *r >= round);
+        while let Some(entry) = self.by_top.first_entry()
+            && *entry.key() < round
+        {
+            let index = entry.remove();
+            self.forget(index);
+        }
+    }
+
+    /// Forget the symbols of `indices`.
+    fn forget(&mut self, indices: Vec<usize>) {
+        for index in indices {
+            let Some(symbol) = self.symbols.remove(&index) else {
+                continue;
+            };
             for (slot, _) in &symbol.slots {
-                self.by_slot.entry(*slot).or_default().push(index);
+                if let Some(indices) = self.by_slot.get_mut(slot) {
+                    indices.retain(|i| *i != index);
+                    if indices.is_empty() {
+                        self.by_slot.remove(slot);
+                    }
+                }
             }
-            self.symbols.push(symbol);
         }
     }
 
@@ -480,14 +508,14 @@ impl Decoder {
         }
         let targets: Vec<Slot> = parts.keys().chain(&absent).copied().collect();
         // The blocks held whole at the slots the relevant symbols cover, noted or stored.
-        let mut whole: HashMap<Slot, Vec<Data<Block>>> = HashMap::new();
+        let mut whole: FxHashMap<Slot, Vec<Data<Block>>> = FxHashMap::default();
         for &s in targets
             .iter()
             .flat_map(|slot| self.by_slot.get(slot).into_iter().flatten())
         {
-            for (slot, _) in &self.symbols[s].slots {
+            for (slot, _) in &self.symbols[&s].slots {
                 whole.entry(*slot).or_insert_with(|| {
-                    let mut blocks = self.whole.get(slot).cloned().unwrap_or_default();
+                    let mut blocks = self.whole.get(&(slot.1, slot.0)).cloned().unwrap_or_default();
                     for block in stored(*slot) {
                         if !blocks.iter().any(|b| b.reference() == block.reference()) {
                             blocks.push(block);
@@ -517,17 +545,17 @@ impl Decoder {
         let mut relevant: Vec<usize> = targets
             .iter()
             .flat_map(|slot| self.by_slot.get(slot).into_iter().flatten().copied())
-            .collect::<HashSet<_>>()
+            .collect::<FxHashSet<_>>()
             .into_iter()
             .collect();
         relevant.sort();
         // The unknowns: fragments by slot and index, of a block held in part (with its
         // reference and length) or of none held yet.
         let mut columns: Vec<Column> = Vec::new();
-        let mut column_of: HashMap<(Slot, u16), usize> = HashMap::new();
+        let mut column_of: FxHashMap<(Slot, u16), usize> = FxHashMap::default();
         let mut rows: Vec<(Vec<usize>, usize)> = Vec::new();
         'symbols: for &s in &relevant {
-            let symbol = &self.symbols[s];
+            let symbol = &self.symbols[&s];
             let mut unknown = Vec::new();
             for &(slot, count) in &symbol.slots {
                 let (block, missing): (Option<(BlockReference, u32)>, Vec<u16>) =
@@ -618,7 +646,7 @@ impl Decoder {
                 found
                     .entry(slot)
                     .or_default()
-                    .push((index, data, self.symbols[combined[0]].from));
+                    .push((index, data, self.symbols[&combined[0]].from));
                 continue;
             };
             let bytes = Bytes::from(data[..fragments::fragment_len(len, index)].to_vec());
@@ -630,7 +658,7 @@ impl Decoder {
                     len,
                     bytes,
                 },
-                self.symbols[combined[0]].from,
+                self.symbols[&combined[0]].from,
             ));
         }
         // A slot held nothing of whose every fragment is determined: the block, from its bytes
@@ -639,7 +667,7 @@ impl Decoder {
             parts.sort_by_key(|(index, ..)| *index);
             let count = self.by_slot.get(&slot).and_then(|symbols| {
                 symbols.iter().find_map(|&s| {
-                    self.symbols[s]
+                    self.symbols[&s]
                         .slots
                         .iter()
                         .find(|(other, _)| *other == slot)
@@ -686,11 +714,11 @@ impl Decoder {
         index: u16,
         held_at: &impl Fn(&Slot) -> Option<Held<'a>>,
     ) -> Option<Vec<u8>> {
-        if let Payload::Virtual(_) = &self.symbols[combined[0]].payload {
+        if let Payload::Virtual(_) = &self.symbols[&combined[0]].payload {
             // Any symbol of the combination may be the one that covers the block.
             let block = combined
                 .iter()
-                .find_map(|&s| match &self.symbols[s].payload {
+                .find_map(|&s| match &self.symbols[&s].payload {
                     Payload::Virtual(blocks) => blocks.iter().find(|b| {
                         (b.author(), b.round()) == slot
                             && reference.is_none_or(|reference| *b.reference() == reference)
@@ -703,7 +731,7 @@ impl Decoder {
         }
         let mut data = vec![0u8; FRAGMENT_BYTES];
         for &s in combined {
-            let symbol = &self.symbols[s];
+            let symbol = &self.symbols[&s];
             let Payload::Bytes(bytes) = &symbol.payload else {
                 return None;
             };

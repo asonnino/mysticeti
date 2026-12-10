@@ -40,6 +40,9 @@ const GOLDEN_RATIO_MIXER: u64 = 0x9E37_79B9_7F4A_7C15;
 pub struct BlockDigest([u8; BLOCK_DIGEST_SIZE]);
 
 impl BlockDigest {
+    /// The least digest, a bound for ranges over digests.
+    pub const MIN: Self = Self([0; BLOCK_DIGEST_SIZE]);
+
     /// Hashes all the provided fields.
     pub(super) fn new(
         authority: Authority,

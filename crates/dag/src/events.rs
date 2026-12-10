@@ -24,12 +24,12 @@ pub struct BlockId {
 
 impl From<&BlockReference> for BlockId {
     fn from(reference: &BlockReference) -> Self {
-        let digest = reference
-            .digest
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut digest = String::with_capacity(2 * reference.digest.as_ref().len());
+        for byte in reference.digest.as_ref() {
+            digest.push(HEX[(byte >> 4) as usize] as char);
+            digest.push(HEX[(byte & 15) as usize] as char);
+        }
         Self {
             author: reference.authority,
             round: reference.round,

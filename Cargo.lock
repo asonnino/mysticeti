@@ -1236,6 +1236,7 @@ dependencies = [
  "prometheus",
  "rand 0.8.8",
  "reqwest",
+ "rustc-hash",
  "seahash",
  "serde",
  "serde_json",

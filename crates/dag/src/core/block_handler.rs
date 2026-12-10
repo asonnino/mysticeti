@@ -50,6 +50,11 @@ impl<C: Ctx> RealBlockHandler<C> {
         self.pending_transactions = count;
     }
 
+    /// Counts the transactions of an excluded own block, queued to be proposed again.
+    pub(super) fn requeue_transactions(&mut self, count: usize) {
+        self.pending_transactions += count;
+    }
+
     fn receive_with_limit(&mut self) -> Option<Vec<Transaction>> {
         if self.pending_transactions >= SOFT_MAX_PROPOSED_PER_BLOCK {
             return None;

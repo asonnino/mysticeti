@@ -8,6 +8,7 @@ use std::{
 };
 
 use futures::future::join_all;
+use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -456,7 +457,7 @@ struct SymbolSender {
     /// whole blocks of it from `f + 1` other authors).
     triggered: BTreeSet<(RoundNumber, bool)>,
     /// When each block held whole was first seen, for the recent arrivals.
-    seen: HashMap<BlockReference, Duration>,
+    seen: FxHashMap<BlockReference, Duration>,
     /// When symbols were last sent.
     last_sent: Duration,
     /// The wait before the next idle batch; it doubles after each.
@@ -507,6 +508,18 @@ struct Pull {
     next_at: Duration,
     /// When the last request for it was sent.
     sent_at: Duration,
+    /// The peer asked last, and the share of that peer's request queue the request takes.
+    asked: Option<(Authority, usize)>,
+}
+
+/// The share of a peer's queue of requests one want takes: a request names up to
+/// [`net_sync::MAXIMUM_BLOCK_REQUEST`] blocks or slots, but asks for the fragments of one block.
+fn queue_share(partial: bool) -> usize {
+    if partial {
+        net_sync::MAXIMUM_BLOCK_REQUEST
+    } else {
+        1
+    }
 }
 
 impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
@@ -663,6 +676,19 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             control.tick(now, || self.inner.queueing.take_mean());
         }
         let timer = Duration::from_millis(pull.timer_ms);
+        // The share of each peer's queue of requests taken by requests still in flight: a peer
+        // drops a request that finds its queue full, unanswered, and the want then waits out its
+        // retry, which backs off.
+        let capacity = QUEUED_REQUESTS * net_sync::MAXIMUM_BLOCK_REQUEST;
+        let mut queued: HashMap<Authority, usize> = HashMap::new();
+        for entry in self.pulls.values() {
+            if let Some((peer, share)) = entry.asked
+                && entry.tries > 0
+                && now < entry.next_at
+            {
+                *queued.entry(peer).or_default() += share;
+            }
+        }
         // References that may still be sent this tick: the window less those in flight.
         let mut budget = self.control.as_ref().map(|control| {
             let in_flight = self
@@ -694,6 +720,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                 tries: 0,
                 next_at: now + first,
                 sent_at: now,
+                asked: None,
             });
             let old = want.round() + 2 <= state.quorum_round && !repairing;
             if (state.behind || old) && entry.tries == 0 {
@@ -710,6 +737,9 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             // author's next block alone, and its author may be gone or lossy, while most peers
             // hold it. From the candidate this try rotates to, the first the replica is
             // connected to: a holder that crashed would otherwise be chosen again at every try.
+            // The turn over every peer starts at a peer that depends on the slot, so that the
+            // wants of a replica far behind spread over the peers rather than fill one peer's
+            // queue of requests, which drops what does not fit.
             let mut known = holders.clone();
             if known.is_empty() {
                 known.push(reference.authority);
@@ -726,15 +756,18 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                 let mut peers: Vec<Authority> = self.senders.keys().copied().collect();
                 peers.sort();
                 if !peers.is_empty() {
-                    let start = (tries - 2 * known.len()) % peers.len();
+                    let offset = reference.authority.index() + reference.round as usize;
+                    let start = (tries - 2 * known.len() + offset) % peers.len();
                     peers.rotate_left(start);
                 }
                 peers
             };
-            let Some(peer) = candidates
-                .into_iter()
-                .find(|peer| *peer != self.id && self.senders.contains_key(peer))
-            else {
+            let share = queue_share(partial.contains(&reference));
+            let Some(peer) = candidates.into_iter().find(|peer| {
+                *peer != self.id
+                    && self.senders.contains_key(peer)
+                    && queued.get(peer).copied().unwrap_or(0) + share <= capacity
+            }) else {
                 continue;
             };
             if let Some(budget) = budget.as_mut() {
@@ -755,6 +788,8 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             {
                 loss.miss();
             }
+            *queued.entry(peer).or_default() += share;
+            entry.asked = Some((peer, share));
             requests.entry(peer).or_default().push(want);
         }
         // Only a request sent counts as a try: one that finds the peer's queue full is due
@@ -886,12 +921,12 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             loss.quorum(quorum_round);
         }
         let lowest = quorum_round.saturating_sub(coding.keep_rounds);
-        let mut held = self.inner.decoder().whole_between(lowest, quorum_round + 2);
-        for round in lowest..=quorum_round + 2 {
-            held.extend(self.inner.block_reader.get_blocks_by_round(round));
-        }
-        held.sort_by_key(|block| *block.reference());
-        held.dedup_by_key(|block| *block.reference());
+        // Both lists come sorted by reference: the stored by round and then author and digest.
+        let noted = self.inner.decoder().whole_between(lowest, quorum_round + 2);
+        let stored: Vec<Data<Block>> = (lowest..=quorum_round + 2)
+            .flat_map(|round| self.inner.block_reader.get_blocks_by_round(round))
+            .collect();
+        let held = merge_by_reference(noted, stored);
         for block in &held {
             self.symbols.seen.entry(*block.reference()).or_insert(now);
         }
@@ -1141,5 +1176,25 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             }
         }
         None
+    }
+}
+
+/// The blocks of `a` and `b`, each sorted by reference, merged in that order without repeats.
+fn merge_by_reference(a: Vec<Data<Block>>, b: Vec<Data<Block>>) -> Vec<Data<Block>> {
+    let mut out: Vec<Data<Block>> = Vec::with_capacity(a.len() + b.len());
+    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
+    loop {
+        let next = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if x.reference() <= y.reference() => a.next(),
+            (Some(_), Some(_)) => b.next(),
+            (Some(_), None) => a.next(),
+            (None, _) => b.next(),
+        };
+        let Some(block) = next else {
+            return out;
+        };
+        if out.last().is_none_or(|last| last.reference() != block.reference()) {
+            out.push(block);
+        }
     }
 }

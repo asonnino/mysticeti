@@ -27,6 +27,7 @@ serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
 tabled = "0.22.0"
+rustc-hash = "2.1.2"
 tempfile = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

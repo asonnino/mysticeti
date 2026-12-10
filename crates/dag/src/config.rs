@@ -281,6 +281,10 @@ pub struct PullParameters {
     /// the replica is behind.
     #[serde(default = "pull_defaults::timer_ms")]
     pub timer_ms: u64,
+    /// The interval between two requests for one block before any backoff; `timer_ms` when
+    /// unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_ms: Option<u64>,
     /// After this many requests for one block, the interval between them doubles each time.
     #[serde(default = "pull_defaults::backoff_after")]
     pub backoff_after: u32,
@@ -390,6 +394,7 @@ impl Default for PullParameters {
     fn default() -> Self {
         Self {
             timer_ms: pull_defaults::timer_ms(),
+            retry_ms: None,
             backoff_after: pull_defaults::backoff_after(),
             retry_cap_ms: pull_defaults::retry_cap_ms(),
             depth: None,
@@ -404,12 +409,12 @@ impl Default for PullParameters {
 impl PullParameters {
     /// The wait after the `tries`-th request for a block before the next.
     pub fn retry_after(&self, tries: u32) -> Duration {
-        let timer = self.timer_ms as f64;
+        let base = self.retry_ms.unwrap_or(self.timer_ms);
         let doublings = tries
             .saturating_sub(self.backoff_after.saturating_sub(1))
             .min(30);
         let ms =
-            (timer * f64::from(1u32 << doublings)).min(self.retry_cap_ms.max(self.timer_ms) as f64);
+            (base as f64 * f64::from(1u32 << doublings)).min(self.retry_cap_ms.max(base) as f64);
         Duration::from_millis(ms as u64)
     }
 }
