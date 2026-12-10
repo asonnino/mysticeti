@@ -1,9 +1,10 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The commit rule on a K-partial DAG (`lean-dag`, `docs/kpartial-sparse.md` §4–§5): the indirect
-//! rule links a candidate by certificates in the available sub-DAG below the anchor, and leaves
-//! the slot undecided until that sub-DAG is held down to the round of the certificates.
+//! The commit rule on a K-partial DAG, as proved in Lean (`NodeDecided` in
+//! github.com/gdanezis/lean-dag, `docs/kpartial-sparse.md` §4–§5): the indirect rule links a
+//! candidate by certificates in the available sub-DAG below the anchor, and leaves the slot
+//! undecided until that sub-DAG is held down to the round of the certificates.
 
 use dag::{
     authority::Authority,
