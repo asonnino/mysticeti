@@ -14,6 +14,7 @@ use super::context::SimulatorContext;
 use super::equivocator::Equivocator;
 use super::executor::Sleep;
 use super::latency::{ExponentialJitter, LatencyModel, LinkLatency};
+use super::uplink::{Uplink, UplinkConfig};
 use consensus::leader::LeaderElection;
 use dag::committee::Committee;
 use dag::context::Ctx;
@@ -22,8 +23,15 @@ use dag::sync::network::{Connection, Network, NetworkMessage};
 /// Most messages a link holds in flight before it stops taking new ones.
 const MAX_IN_FLIGHT: usize = 1024;
 
+/// The encoded size of a message, in bytes.
+fn message_bytes(message: &NetworkMessage) -> u64 {
+    bincode::serialized_size(message).unwrap_or(0)
+}
+
 pub struct SimulatedNetwork {
     senders: Vec<mpsc::Sender<Connection>>,
+    /// Each node's uplink, shared by all its outgoing links.
+    uplinks: Vec<Arc<Uplink>>,
     latency: LatencyModel,
     jitter: Option<ExponentialJitter>,
     equivocators: HashMap<usize, Arc<Equivocator>>,
@@ -40,9 +48,14 @@ impl SimulatedNetwork {
                 (Network::new_from_raw(receiver), sender)
             })
             .unzip();
+        let uplinks = senders
+            .iter()
+            .map(|_| Arc::new(Uplink::new(None)))
+            .collect();
         (
             Self {
                 senders,
+                uplinks,
                 latency,
                 jitter: None,
                 equivocators: HashMap::new(),
@@ -72,6 +85,16 @@ impl SimulatedNetwork {
         self
     }
 
+    /// Give every node an uplink of `config`; without one, messages leave at once.
+    pub fn with_uplink(mut self, config: Option<UplinkConfig>) -> Self {
+        self.uplinks = self
+            .senders
+            .iter()
+            .map(|_| Arc::new(Uplink::new(config.clone())))
+            .collect();
+        self
+    }
+
     /// Add `jitter` on top of every link's latency.
     pub fn with_jitter(mut self, jitter: Option<ExponentialJitter>) -> Self {
         self.jitter = jitter;
@@ -96,11 +119,30 @@ impl SimulatedNetwork {
         }
     }
 
+    /// A fresh endpoint for `node`, which restarts: the connections made from now on reach the
+    /// returned [`Network`] instead of the one the node held before.
+    pub fn renew(&mut self, node: usize) -> Network {
+        let (sender, receiver) = mpsc::channel(16);
+        self.senders[node] = sender;
+        Network::new_from_raw(receiver)
+    }
+
+    /// Connect `node` to every other node `links` names.
+    pub async fn connect_node<F: Fn(usize, usize) -> bool>(&self, node: usize, links: F) {
+        for peer in 0..self.senders.len() {
+            if peer != node && links(node, peer) {
+                self.connect(node, peer).await
+            }
+        }
+    }
+
     pub async fn connect(&self, a: usize, b: usize) {
         // `a_receiver` is what `a` hears, i.e. the `b -> a` direction.
         let link = |from, to| self.latency.link(from, to).with_jitter(self.jitter);
-        let (a_sender, a_receiver) = Self::latency_channel(link(b, a));
-        let (b_sender, b_receiver) = Self::latency_channel(link(a, b));
+        let (a_sender, a_receiver) =
+            Self::latency_channel(link(b, a), self.uplinks[b].clone(), message_bytes);
+        let (b_sender, b_receiver) =
+            Self::latency_channel(link(a, b), self.uplinks[a].clone(), message_bytes);
         let (a_inbound, b_inbound) = (a_sender.clone(), b_sender.clone());
         let a_connection = Connection {
             peer_id: b,
@@ -155,9 +197,12 @@ impl SimulatedNetwork {
     }
 
     /// A FIFO link that delays every message by its own latency, independently of those in
-    /// flight.
+    /// flight, after it has left the sender's `uplink`; `size` gives a message's encoded bytes.
+    /// While the uplink's buffer is full, the link takes no new message.
     fn latency_channel<T: Send + 'static + Debug>(
         link: LinkLatency,
+        uplink: Arc<Uplink>,
+        size: fn(&T) -> u64,
     ) -> (mpsc::Sender<T>, mpsc::Receiver<T>) {
         let (buf_sender, mut buf_receiver) = mpsc::channel(16);
         let (sender, receiver) = mpsc::channel(16);
@@ -165,6 +210,8 @@ impl SimulatedNetwork {
             // Messages in flight with their delivery time, and the timer of the front one.
             let mut in_flight: VecDeque<(Duration, T)> = VecDeque::new();
             let mut head_timer: Option<Sleep> = None;
+            // Set while the uplink's buffer is full: when it will have room again.
+            let mut drain_timer: Option<Sleep> = None;
             let mut open = true;
             loop {
                 if head_timer.is_none()
@@ -172,6 +219,12 @@ impl SimulatedNetwork {
                 {
                     let delay = deliver_at.saturating_sub(SimulatorContext::time());
                     head_timer = Some(Sleep::new(delay));
+                }
+                if drain_timer.is_none() {
+                    let wait = uplink.wait(SimulatorContext::time());
+                    if !wait.is_zero() {
+                        drain_timer = Some(Sleep::new(wait));
+                    }
                 }
                 // Biased: an unbiased `select!` picks its branch from a process-seeded RNG.
                 select! {
@@ -186,16 +239,22 @@ impl SimulatedNetwork {
                             return;
                         }
                     }
+                    _ = async { drain_timer.as_mut().expect("guarded").await },
+                        if drain_timer.is_some() =>
+                    {
+                        drain_timer = None;
+                    }
                     message = buf_receiver.recv(),
-                        if open && in_flight.len() < MAX_IN_FLIGHT =>
+                        if open && in_flight.len() < MAX_IN_FLIGHT && drain_timer.is_none() =>
                     {
                         let Some(message) = message else {
                             open = false;
                             continue;
                         };
+                        let departure = uplink.send(SimulatorContext::time(), size(&message));
                         let latency = SimulatorContext::with_rng(|rng| link.sample(rng));
                         // A message due before its predecessor still waits behind it.
-                        in_flight.push_back((SimulatorContext::time() + latency, message));
+                        in_flight.push_back((departure + latency, message));
                     }
                     else => return,
                 }
@@ -220,7 +279,12 @@ mod tests {
     use rand::{SeedableRng, rngs::StdRng};
 
     use super::{MAX_IN_FLIGHT, SimulatedNetwork};
-    use crate::{context::SimulatorContext, executor::SimulatorExecutor, latency::LinkLatency};
+    use crate::{
+        context::SimulatorContext,
+        executor::SimulatorExecutor,
+        latency::LinkLatency,
+        uplink::{Uplink, UplinkConfig},
+    };
 
     fn run(test: impl Future<Output = ()> + Send + 'static) {
         SimulatorExecutor::run(StdRng::seed_from_u64(0), test);
@@ -230,11 +294,95 @@ mod tests {
         LinkLatency::new(latency, Duration::ZERO..Duration::ZERO)
     }
 
+    fn unlimited() -> Arc<Uplink> {
+        Arc::new(Uplink::new(None))
+    }
+
+    /// Every message is 10 KB.
+    fn ten_kb(_: &Duration) -> u64 {
+        10_000
+    }
+
+    #[test]
+    fn a_message_arrives_after_its_transmission_and_the_latency() {
+        run(async {
+            let config = UplinkConfig::new(8.0); // one byte per microsecond
+            let transmission = Duration::from_micros(config.wire_bytes(10_000));
+            let uplink = Arc::new(Uplink::new(Some(config)));
+            let latency = Duration::from_millis(100);
+            let (sender, mut receiver) =
+                SimulatedNetwork::latency_channel(constant(latency), uplink, ten_kb);
+            let sent_at = SimulatorContext::time();
+            sender.send(sent_at).await.unwrap();
+            receiver.recv().await.unwrap();
+            let elapsed = SimulatorContext::time() - sent_at;
+            assert!(elapsed.abs_diff(latency + transmission) < Duration::from_micros(2));
+        });
+    }
+
+    #[test]
+    fn links_of_one_uplink_share_its_rate() {
+        run(async {
+            let config = UplinkConfig::new(8.0);
+            let transmission = Duration::from_micros(config.wire_bytes(10_000));
+            let uplink = Arc::new(Uplink::new(Some(config)));
+            let latency = Duration::from_millis(50);
+            let (to_a, mut at_a) =
+                SimulatedNetwork::latency_channel(constant(latency), uplink.clone(), ten_kb);
+            let (to_b, mut at_b) =
+                SimulatedNetwork::latency_channel(constant(latency), uplink, ten_kb);
+            let sent_at = SimulatorContext::time();
+            to_a.send(sent_at).await.unwrap();
+            to_b.send(sent_at).await.unwrap();
+            at_a.recv().await.unwrap();
+            let first = SimulatorContext::time() - sent_at;
+            at_b.recv().await.unwrap();
+            let second = SimulatorContext::time() - sent_at;
+            assert!(first.abs_diff(latency + transmission) < Duration::from_micros(2));
+            assert!(second.abs_diff(latency + 2 * transmission) < Duration::from_micros(2));
+        });
+    }
+
+    #[test]
+    fn a_full_uplink_buffer_holds_the_sender_back() {
+        run(async {
+            let config = UplinkConfig {
+                buffer_bytes: Some(15_000),
+                ..UplinkConfig::new(8.0)
+            };
+            let transmission = Duration::from_micros(config.wire_bytes(10_000));
+            let uplink = Arc::new(Uplink::new(Some(config)));
+            let (sender, mut receiver) =
+                SimulatedNetwork::latency_channel(constant(Duration::ZERO), uplink, ten_kb);
+            let total = 30;
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let counter = accepted.clone();
+            SimulatorContext::spawn(async move {
+                for _ in 0..total {
+                    sender.send(SimulatorContext::time()).await.unwrap();
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            // The link takes a message only while the backlog fits in the buffer, so beyond the
+            // messages its input channel holds, the sender waits for the uplink to drain.
+            SimulatorContext::sleep(transmission / 4).await;
+            let early = accepted.load(Ordering::Relaxed);
+            assert!(early < total, "the buffer never held the sender back");
+            for _ in 0..total {
+                receiver.recv().await.unwrap();
+            }
+            // Holding the sender back loses no time: the uplink is busy throughout.
+            let elapsed = SimulatorContext::time();
+            assert!(elapsed.abs_diff(total as u32 * transmission) < Duration::from_micros(50));
+        });
+    }
+
     #[test]
     fn messages_are_delayed_independently() {
         run(async {
             let latency = Duration::from_millis(100);
-            let (sender, mut receiver) = SimulatedNetwork::latency_channel(constant(latency));
+            let (sender, mut receiver) =
+                SimulatedNetwork::latency_channel(constant(latency), unlimited(), |_| 0);
             // Ten messages, 10 ms apart: far faster than one per latency. The sender is
             // dropped with messages still in flight, which must be delivered all the same.
             SimulatorContext::spawn(async move {
@@ -258,7 +406,8 @@ mod tests {
         run(async {
             let jitter = Duration::ZERO..Duration::from_millis(100);
             let link = LinkLatency::new(Duration::ZERO, jitter);
-            let (sender, mut receiver) = SimulatedNetwork::latency_channel(link);
+            let (sender, mut receiver) =
+                SimulatedNetwork::latency_channel(link, unlimited(), |_| 0);
             SimulatorContext::spawn(async move {
                 for message in 0..100 {
                     sender.send(message).await.unwrap();
@@ -275,7 +424,7 @@ mod tests {
     fn a_stuck_receiver_pushes_back() {
         run(async {
             let (sender, mut receiver) =
-                SimulatedNetwork::latency_channel(constant(Duration::ZERO));
+                SimulatedNetwork::latency_channel(constant(Duration::ZERO), unlimited(), |_| 0);
             let mut accepted = 0;
             while sender.try_send(accepted).is_ok() {
                 accepted += 1;
@@ -295,7 +444,8 @@ mod tests {
     fn a_burst_is_bounded() {
         run(async {
             let latency = Duration::from_secs(1);
-            let (sender, mut receiver) = SimulatedNetwork::latency_channel(constant(latency));
+            let (sender, mut receiver) =
+                SimulatedNetwork::latency_channel(constant(latency), unlimited(), |_| 0);
             let sent = Arc::new(AtomicUsize::new(0));
             let counter = sent.clone();
             SimulatorContext::spawn(async move {

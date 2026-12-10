@@ -18,7 +18,7 @@ use replica::config::ReplicaParameters;
 use replica::result::Outcome;
 use simulator::{
     ExponentialJitter, Geography, LatencyModel, NetworkTopology, SimulatedNetwork,
-    SimulationConfig, SimulationMode, SimulationRunner, UniformLatency,
+    SimulationConfig, SimulationMode, SimulationRunner, UniformLatency, UplinkConfig,
 };
 
 #[test]
@@ -188,6 +188,30 @@ fn recording_events_without_changing_the_run() {
         let distinct: std::collections::HashSet<_> = admitted.iter().collect();
         assert_eq!(distinct.len(), admitted.len(), "node {node}");
     }
+}
+
+#[test]
+fn a_slow_uplink_slows_the_rounds() {
+    let commits = |uplink| {
+        let config = SimulationConfig {
+            duration_secs: 5,
+            uplink,
+            ..Default::default()
+        };
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+        result.storages[0].iter_commits().count()
+    };
+    let unlimited = commits(None);
+    let fast = commits(Some(UplinkConfig::new(1000.0)));
+    let slow = commits(Some(UplinkConfig::new(1.0)));
+    // At 1 Gb/s a block of a few hundred bytes leaves in microseconds; at 1 Mb/s, sending it to
+    // nine peers takes tens of milliseconds a round.
+    assert!(
+        fast + 2 >= unlimited,
+        "{fast} commits at 1 Gb/s, {unlimited} unlimited"
+    );
+    assert!(slow < fast, "{slow} commits at 1 Mb/s, {fast} at 1 Gb/s");
 }
 
 #[test]

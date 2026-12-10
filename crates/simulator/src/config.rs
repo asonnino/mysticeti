@@ -6,6 +6,7 @@ use std::{fmt, num::NonZeroU64, time::Duration};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::latency::{ExponentialJitter, LatencyModel};
+use crate::uplink::UplinkConfig;
 use dag::config::ImportExport;
 use replica::config::{LoadGeneratorConfig, ReplicaParameters};
 
@@ -78,6 +79,14 @@ pub struct SimulationConfig {
     /// result, and into `events.ndjson` when the run writes an output directory.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub record_events: bool,
+    /// Every node's uplink: its rate, buffer and packet framing. Messages leave at once when
+    /// unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uplink: Option<UplinkConfig>,
+    /// Nodes that crash during the run, and restart from their WAL if `restart_after_secs`
+    /// is set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crashes: Vec<Crash>,
 }
 
 impl Default for SimulationConfig {
@@ -95,6 +104,8 @@ impl Default for SimulationConfig {
             equivocating_leaders: Vec::new(),
             sample_interval_secs: None,
             record_events: false,
+            uplink: None,
+            crashes: Vec::new(),
         }
     }
 }
@@ -107,6 +118,62 @@ impl SimulationConfig {
 
 impl ImportExport for SimulationConfig {}
 
+/// A node that stops at `at_secs`, dropping its connections, and restarts from its WAL
+/// `restart_after_secs` later, reconnecting to the peers the topology links it to; without a
+/// restart it stays down to the end of the run.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Crash {
+    pub node: usize,
+    pub at_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_after_secs: Option<f64>,
+}
+
+impl SimulationConfig {
+    /// Check that every crash names a node of the committee, happens within the run, restarts
+    /// before its end, and that the crashes of one node do not overlap.
+    pub fn validate_crashes(&self) -> Result<(), String> {
+        let duration = self.duration().as_secs_f64();
+        let mut by_node: Vec<Vec<(f64, f64)>> = vec![Vec::new(); self.committee_size];
+        for crash in &self.crashes {
+            if crash.node >= self.committee_size {
+                return Err(format!(
+                    "crash of node {}, outside the committee",
+                    crash.node
+                ));
+            }
+            if !(crash.at_secs.is_finite() && 0.0 < crash.at_secs && crash.at_secs < duration) {
+                return Err(format!(
+                    "crash of node {} at {} s, outside the run",
+                    crash.node, crash.at_secs
+                ));
+            }
+            let up = match crash.restart_after_secs {
+                Some(after)
+                    if after.is_finite() && after > 0.0 && crash.at_secs + after < duration =>
+                {
+                    crash.at_secs + after
+                }
+                Some(after) => {
+                    return Err(format!(
+                        "node {} restarts {after} s after {} s, outside the run",
+                        crash.node, crash.at_secs
+                    ));
+                }
+                None => f64::INFINITY,
+            };
+            by_node[crash.node].push((crash.at_secs, up));
+        }
+        for (node, mut spans) in by_node.into_iter().enumerate() {
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            if spans.windows(2).any(|pair| pair[1].0 <= pair[0].1) {
+                return Err(format!("crashes of node {node} overlap"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum NetworkTopology {
@@ -115,6 +182,20 @@ pub enum NetworkTopology {
     OneDown(usize),
     Partition(Vec<Vec<usize>>),
     Star(usize),
+}
+
+impl NetworkTopology {
+    /// Whether the topology connects nodes `a` and `b`.
+    pub fn links(&self, a: usize, b: usize) -> bool {
+        match self {
+            Self::FullMesh => true,
+            Self::OneDown(excluded) => a != *excluded && b != *excluded,
+            Self::Partition(groups) => groups
+                .iter()
+                .any(|group| group.contains(&a) && group.contains(&b)),
+            Self::Star(center) => a == *center || b == *center,
+        }
+    }
 }
 
 impl fmt::Display for NetworkTopology {

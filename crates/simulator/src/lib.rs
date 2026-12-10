@@ -11,8 +11,9 @@ pub mod latency;
 pub mod network;
 pub mod runner;
 pub mod tracing;
+pub mod uplink;
 
-pub use config::{NetworkTopology, SimulationConfig, SimulationMode};
+pub use config::{Crash, NetworkTopology, SimulationConfig, SimulationMode};
 pub use context::{SimulatorContext, SimulatorInstant};
 pub use event_simulator::{Scheduler, Simulator, SimulatorState};
 pub use executor::{JoinError, JoinHandle, SimulatorExecutor, Sleep};
@@ -20,3 +21,4 @@ pub use latency::{ExponentialJitter, Geography, LatencyError, LatencyModel, Unif
 pub use network::SimulatedNetwork;
 pub use runner::SimulationRunner;
 pub use tracing::SimulatorTracing;
+pub use uplink::UplinkConfig;
