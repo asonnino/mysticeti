@@ -175,6 +175,24 @@ pub struct PullParameters {
     /// `backoff_after` and `retry_cap_ms`, and nothing bounds the references in flight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adaptive: Option<AdaptivePull>,
+    /// Blocks carry the bitmap of their window, to the depth K of the K-partial design (to
+    /// `stock_bitmap_depth` under the stock design), `K + 2` rows (see [`crate::window`]); a
+    /// replica holding a block asks for the window's blocks it lacks in one request.
+    #[serde(default)]
+    pub bitmap: bool,
+    /// The depth of the window bitmap under the stock design, whose admission has no K.
+    #[serde(default = "pull_defaults::stock_bitmap_depth")]
+    pub stock_bitmap_depth: u64,
+}
+
+impl PullParameters {
+    /// The depth of the window bitmap blocks carry under `design`, if they carry one.
+    pub fn bitmap_depth(&self, design: Design) -> Option<u64> {
+        self.bitmap.then_some(match design {
+            Design::Kpartial { depth, .. } => depth,
+            Design::Stock => self.stock_bitmap_depth,
+        })
+    }
 }
 
 /// The congestion control of the pull. The retry timeout is the smoothed response time of
@@ -226,6 +244,10 @@ pub mod pull_defaults {
         500
     }
 
+    pub fn stock_bitmap_depth() -> u64 {
+        6
+    }
+
     pub fn backoff_after() -> u32 {
         3
     }
@@ -248,6 +270,8 @@ impl Default for PullParameters {
             depth: None,
             tick_ms: pull_defaults::tick_ms(),
             adaptive: None,
+            bitmap: false,
+            stock_bitmap_depth: pull_defaults::stock_bitmap_depth(),
         }
     }
 }

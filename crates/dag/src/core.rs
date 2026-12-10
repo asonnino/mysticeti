@@ -37,6 +37,9 @@ use crate::{
 /// Most holders [`Core::pull_state`] names for one missing block.
 const PULL_HOLDERS: usize = 4;
 
+/// The held blocks whose window gaps the pull looks at, the most recent first.
+const WINDOW_ROOTS: usize = 64;
+
 pub struct Core<C: Ctx, D: DagConsensus> {
     block_manager: BlockManager,
     pending: VecDeque<(WalPosition, MetaStatement)>,
@@ -55,6 +58,8 @@ pub struct Core<C: Ctx, D: DagConsensus> {
     committer: D,
     build: BuildRule,
     design: Design,
+    /// The depth K of the window bitmap the blocks built carry; none when unset.
+    bitmap_depth: Option<RoundNumber>,
     /// Under the K-partial designs, the own blocks built and not yet output, by round.
     unoutput: std::collections::BTreeMap<RoundNumber, Data<Block>>,
 }
@@ -99,6 +104,9 @@ pub struct PullState {
     pub lowest_undecided: RoundNumber,
     /// The node's quorum round (its threshold clock).
     pub quorum_round: RoundNumber,
+    /// The gaps in the windows of the held blocks not yet admitted, by their bitmaps, when
+    /// blocks carry them.
+    pub gaps: Vec<crate::core::block_manager::WindowGap>,
 }
 
 #[derive(Debug)]
@@ -188,6 +196,7 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
             committer,
             build: BuildRule::Stock,
             design: Design::Stock,
+            bitmap_depth: None,
             unoutput: Default::default(),
         };
 
@@ -327,12 +336,17 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         }
 
         assert!(!includes.is_empty());
+        let window = self
+            .bitmap_depth
+            .map(|depth| self.window_bitmap(clock_round, depth, &includes))
+            .unwrap_or_default();
         let time_ns = C::timestamp_utc().as_nanos() as u64;
         let block = Block::new(
             self.authority,
             clock_round,
             includes,
             claims,
+            window,
             statements,
             time_ns,
             &self.crypto,
@@ -511,10 +525,17 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
             })
             .collect();
         unbacked.sort_by_key(|(reference, _)| (reference.round, reference.authority));
+        let gaps = if self.bitmap_depth.is_some() {
+            self.block_manager
+                .window_gaps(WINDOW_ROOTS, self.authority, PULL_HOLDERS)
+        } else {
+            Vec::new()
+        };
         PullState {
             missing,
             unbacked,
             behind,
+            gaps,
             lowest_undecided,
             quorum_round: clock,
         }
@@ -594,6 +615,11 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         }
     }
 
+    /// Let the blocks built carry the bitmap of their window to depth `depth`.
+    pub fn set_bitmap_depth(&mut self, depth: Option<RoundNumber>) {
+        self.bitmap_depth = depth;
+    }
+
     pub fn design(&self) -> Design {
         self.design
     }
@@ -603,6 +629,25 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
     /// leader blocks of that round) when the design allows it, the author does not lead `round`,
     /// its latest block lies one round below, and it holds a leader block of every slot there;
     /// dense (every author it holds there) otherwise.
+    /// The encoded bitmap of the window of a block of `round` with references `includes`: the
+    /// blocks held that the references reach down to round `round - depth - 1`.
+    fn window_bitmap(
+        &self,
+        round: RoundNumber,
+        depth: RoundNumber,
+        includes: &[BlockReference],
+    ) -> Vec<u8> {
+        let reader = self.storage.block_reader();
+        let lowest = round.saturating_sub(depth + 1);
+        let reached = crate::window::reach(includes, lowest, |reference| {
+            reader
+                .get_block(*reference)
+                .map(|block| block.includes().to_vec())
+        });
+        let rows = (depth + 2) as usize;
+        crate::window::Window::of(round, self.committee.len(), rows, &reached).encode()
+    }
+
     fn kpartial_includes(&self, round: RoundNumber) -> Vec<BlockReference> {
         let below = round - 1;
         let own = *self.last_own_block.block.reference();

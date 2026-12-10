@@ -134,6 +134,10 @@ pub struct Block {
     /// votes from a quorum one round above it. Empty under the stock design.
     claims: Vec<BlockReference>,
 
+    /// The encoded bitmap of the block's window ([`crate::window`]), a hint for pulls; empty
+    /// when blocks carry none.
+    window: Vec<u8>,
+
     /// Transactions batched into this block.
     transactions: Vec<Transaction>,
 
@@ -157,6 +161,7 @@ impl Block {
             },
             includes: vec![],
             claims: vec![],
+            window: vec![],
             transactions: vec![],
             timestamp_ns: 0,
             signature: SignatureBytes::dummy(),
@@ -164,11 +169,13 @@ impl Block {
     }
 
     /// Create a new block, signing it with the provided crypto engine.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         authority: Authority,
         round: RoundNumber,
         includes: Vec<BlockReference>,
         claims: Vec<BlockReference>,
+        window: Vec<u8>,
         transactions: Vec<Transaction>,
         timestamp_ns: u64,
         crypto: &CryptoEngine,
@@ -178,6 +185,7 @@ impl Block {
             round,
             &includes,
             &claims,
+            &window,
             &transactions,
             timestamp_ns,
         );
@@ -190,6 +198,7 @@ impl Block {
             reference,
             includes,
             claims,
+            window,
             transactions,
             timestamp_ns,
             signature,
@@ -212,10 +221,18 @@ impl Block {
             },
             includes,
             claims: vec![],
+            window: vec![],
             transactions: vec![],
             timestamp_ns: 0,
             signature: SignatureBytes::dummy(),
         }
+    }
+
+    /// Set the encoded window bitmap of a test block.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_window(mut self, window: Vec<u8>) -> Self {
+        self.window = window;
+        self
     }
 
     /// Set the claims of a test block.
@@ -325,6 +342,20 @@ impl Block {
     /// The leader blocks this block claims are certified.
     pub fn claims(&self) -> &[BlockReference] {
         &self.claims
+    }
+
+    /// The encoded window bitmap; empty when the block carries none.
+    pub fn window_bytes(&self) -> &[u8] {
+        &self.window
+    }
+
+    /// The window bitmap, for a committee of `n`; `None` when the block carries none or its
+    /// encoding is malformed.
+    pub fn window(&self, n: usize) -> Option<crate::window::Window> {
+        if self.window.is_empty() {
+            return None;
+        }
+        crate::window::Window::decode(self.round(), n, &self.includes, &self.window)
     }
 
     /// The transactions batched into this block.
@@ -487,6 +518,7 @@ pub(crate) mod test {
                 includes.clone(),
                 claims,
                 vec![],
+                vec![],
                 0,
                 &crypto,
             )
@@ -505,10 +537,26 @@ pub(crate) mod test {
             [includes.clone(), claims.clone()].concat(),
             vec![],
             vec![],
+            vec![],
             0,
             &crypto,
         );
         assert_ne!(moved.digest(), claiming.digest());
+        // A window bitmap is part of the block too.
+        let with_window = Block::new(
+            Authority::new(0),
+            1,
+            includes.clone(),
+            claims.clone(),
+            vec![1, 1, 0],
+            vec![],
+            0,
+            &crypto,
+        );
+        assert_ne!(with_window.digest(), claiming.digest());
+        with_window
+            .verify(&committee, 3, &crypto.verifier(), KPARTIAL)
+            .expect("a signed block with a window verifies");
         // Claims changed after signing fail verification.
         let tampered = claiming.clone().with_claims(vec![]);
         assert!(

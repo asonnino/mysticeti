@@ -73,6 +73,8 @@ pub enum Request {
     Votes(Vec<BlockReference>),
     /// The fragments of one block, by index.
     Fragments(BlockReference, Vec<u16>),
+    /// The blocks at slots of a block's window.
+    Window(BlockReference, Vec<(Authority, RoundNumber)>),
 }
 
 /// Most requests from one peer queued for an answer; a request beyond them is dropped, and the
@@ -152,6 +154,16 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
         while let Some(request) = requests.recv().await {
             let references = match request {
                 Request::Blocks(references) => references,
+                // Every block held at each slot: of twins, the requester keeps those it needs.
+                Request::Window(_root, slots) => slots
+                    .into_iter()
+                    .flat_map(|(author, round)| {
+                        inner
+                            .block_reader
+                            .get_blocks_at_authority_round(author, round)
+                    })
+                    .map(|block| *block.reference())
+                    .collect(),
                 Request::Votes(claimed) => {
                     for claimed in claimed {
                         for vote in inner.block_reader.get_blocks_by_round(claimed.round + 1) {
@@ -441,12 +453,26 @@ enum Want {
     Block(BlockReference),
     /// The votes for a claimed block, from a quorum.
     Votes(BlockReference),
+    /// The block at a slot `(author, round)` of a held block's window, by its window bitmap:
+    /// the held block (the root) and the slot.
+    Slot(BlockReference, Authority, RoundNumber),
 }
 
 impl Want {
+    /// The block wanted, or, for a slot, the root whose window names it.
     fn reference(&self) -> BlockReference {
         match self {
-            Self::Block(reference) | Self::Votes(reference) => *reference,
+            Self::Block(reference) | Self::Votes(reference) | Self::Slot(reference, ..) => {
+                *reference
+            }
+        }
+    }
+
+    /// The round of what is wanted.
+    fn round(&self) -> RoundNumber {
+        match self {
+            Self::Slot(_, _, round) => *round,
+            _ => self.reference().round,
         }
     }
 }
@@ -546,10 +572,23 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                     .map(|(claimed, claimers)| (Want::Votes(claimed), claimers)),
             )
             .collect();
+        // The gaps in the windows of held blocks, by their bitmaps: each slot from the root's
+        // holders, rotated by its place in the gap, so that one gap is asked of several holders
+        // at once.
+        let mut wants = wants;
+        for gap in state.gaps {
+            for (i, (author, round)) in gap.slots.into_iter().enumerate() {
+                let mut holders = gap.holders.clone();
+                if !holders.is_empty() {
+                    let len = holders.len();
+                    holders.rotate_left(i % len);
+                }
+                wants.push((Want::Slot(gap.root, author, round), holders));
+            }
+        }
         // The blocks held in part are wanted too, from the peer that sent their fragments first:
         // a block may be referenced by no block held yet. Those the pull would no longer ask for
         // are dropped.
-        let mut wants = wants;
         {
             let mut reassembly = self.inner.fragments();
             if let Some(depth) = pull.depth {
@@ -607,7 +646,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             let reference = want.reference();
             if pull
                 .depth
-                .is_some_and(|depth| reference.round + depth < state.lowest_undecided)
+                .is_some_and(|depth| want.round() + depth < state.lowest_undecided)
             {
                 self.pulls.remove(&want);
                 continue;
@@ -617,7 +656,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                 next_at: now + timer,
                 sent_at: now,
             });
-            let old = reference.round + 2 <= state.quorum_round;
+            let old = want.round() + 2 <= state.quorum_round;
             if (state.behind || old) && entry.tries == 0 {
                 entry.next_at = entry.next_at.min(now);
             }
@@ -670,9 +709,48 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             let Some(sender) = self.senders.get(&peer) else {
                 continue;
             };
+            let (slots, wants): (Vec<Want>, Vec<Want>) = wants
+                .into_iter()
+                .partition(|want| matches!(want, Want::Slot(..)));
             let (blocks, votes): (Vec<Want>, Vec<Want>) = wants
                 .into_iter()
                 .partition(|want| matches!(want, Want::Block(_)));
+            // The slots of one root's window in one request.
+            let mut by_root: BTreeMap<BlockReference, Vec<Want>> = BTreeMap::new();
+            for want in slots {
+                by_root.entry(want.reference()).or_default().push(want);
+            }
+            for (root, wants) in by_root {
+                for chunk in wants.chunks(net_sync::MAXIMUM_BLOCK_REQUEST) {
+                    let Ok(permit) = sender.try_reserve() else {
+                        break;
+                    };
+                    let slots = chunk
+                        .iter()
+                        .filter_map(|want| match want {
+                            Want::Slot(_, author, round) => Some((*author, *round)),
+                            _ => None,
+                        })
+                        .collect();
+                    let message = NetworkMessage::RequestWindow(root, slots);
+                    self.metrics
+                        .observe_message_sent(MessageKind::Request, &message);
+                    permit.send(message);
+                    self.metrics.inc_block_sync_requests_sent(peer);
+                    for want in chunk {
+                        let entry = self.pulls.get_mut(want).expect("requested");
+                        entry.tries += 1;
+                        entry.sent_at = now;
+                        entry.next_at = now
+                            + match &self.control {
+                                Some(control) => {
+                                    control.retry_after(entry.tries, pull.backoff_after)
+                                }
+                                None => pull.retry_after(entry.tries),
+                            };
+                    }
+                }
+            }
             // A block held in part: ask for the fragments it lacks, one request per block.
             let (partial, blocks): (Vec<(Want, Vec<u16>)>, Vec<(Want, Option<Vec<u16>>)>) = {
                 let reassembly = self.inner.fragments();
@@ -724,6 +802,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                         NetworkMessage::RequestVotes(references),
                         MessageKind::RequestVotes,
                     ),
+                    Want::Slot(..) => unreachable!("slots are asked for by window"),
                 };
                 self.metrics.observe_message_sent(kind, &message);
                 permit.send(message);

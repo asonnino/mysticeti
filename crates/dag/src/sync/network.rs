@@ -51,6 +51,9 @@ pub enum NetworkMessage {
     Fragments(Vec<Fragment>, Duration),
     /// Request the fragments of a block held in part that the requester lacks.
     RequestFragments(BlockReference, Vec<u16>),
+    /// Request the blocks at slots `(author, round)` of the window of a block, by its window
+    /// bitmap, that the requester lacks.
+    RequestWindow(BlockReference, Vec<(Authority, RoundNumber)>),
 }
 
 pub struct Network {

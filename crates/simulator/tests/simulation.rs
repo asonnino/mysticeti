@@ -1202,3 +1202,52 @@ fn a_subscription_lost_to_a_lossy_receiver_is_renewed() {
         );
     }
 }
+
+#[test]
+fn every_design_with_window_bitmaps_passes_under_bursts() {
+    // Blocks carry the bitmap of their window (to depth 6), and a replica asks for the window's
+    // gaps by slot. Under bursts of loss, for both rules and every design, runs still agree.
+    for protocol in ["mysticeti", "blue-bottle-partially-synchronous"] {
+        for design in [
+            "stock",
+            "{kpartial: {depth: 6, sparse: false}}",
+            "{kpartial: {depth: 6, sparse: true}}",
+        ] {
+            let config: SimulationConfig = serde_yaml::from_str(&format!(
+                indoc! {"
+                committee_size: 10
+                duration_secs: 10
+                rng_seed: 1
+                record_events: true
+                replica_parameters:
+                  consensus: {{protocol: {}, leader_count: 1}}
+                  dag:
+                    build: reactive
+                    design: {}
+                    sync:
+                      stream_backlog: true
+                      resubscribe_ms: 1000
+                      pull: {{timer_ms: 100, adaptive: {{}}, bitmap: true}}
+                load_generator: {{load: 100, transaction_size: 512, initial_delay: 0s}}
+                uplink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
+                downlink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
+                loss: {{packet_loss: 0.001, bursts: {{good_secs: 2.0, bad_secs: 0.5, bad_loss: 0.2}}}}
+            "},
+                protocol, design
+            ))
+            .unwrap();
+            let result = SimulationRunner::new(config).run().unwrap();
+            assert_eq!(result.outcome, Outcome::Pass, "{protocol}, {design}");
+            let highest = result
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Built { block, .. } => Some(block.round),
+                    _ => None,
+                })
+                .max()
+                .unwrap();
+            assert!(highest > 20, "{protocol}, {design}: round {highest}");
+        }
+    }
+}

@@ -148,6 +148,14 @@ impl Replica {
         );
         core.set_build_rule(parameters.dag.build);
         core.set_design(parameters.dag.design);
+        core.set_bitmap_depth(
+            parameters
+                .dag
+                .sync
+                .pull
+                .as_ref()
+                .and_then(|pull| pull.bitmap_depth(parameters.dag.design)),
+        );
         let network_synchronizer = NetworkSyncer::start(
             network,
             core,

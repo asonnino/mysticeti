@@ -525,6 +525,97 @@ impl BlockManager {
     pub fn highest_pending(&self) -> &[RoundNumber] {
         &self.highest_pending
     }
+
+    /// The gaps in the windows of the held blocks not yet admitted, by their window bitmaps:
+    /// for each such block (a root), the most recent first and at most `roots` of them, the slots
+    /// of its window at which the replica holds no block and knows no reference, each slot once,
+    /// with the root's holders: its author, then the authors of the held blocks that reference
+    /// it, at most `limit`, none of them `own`.
+    pub fn window_gaps(
+        &self,
+        roots: usize,
+        own: crate::authority::Authority,
+        limit: usize,
+    ) -> Vec<WindowGap> {
+        let n = self.committee.len();
+        let mut pending: Vec<&Data<Block>> = self.blocks_pending.values().collect();
+        pending.sort_by_key(|block| std::cmp::Reverse(*block.reference()));
+        let mut held: HashSet<(crate::authority::Authority, RoundNumber)> = self
+            .blocks_pending
+            .keys()
+            .map(|reference| (reference.authority, reference.round))
+            .collect();
+        held.extend(
+            self.missing
+                .iter()
+                .flatten()
+                .map(|reference| (reference.authority, reference.round)),
+        );
+        let mut gaps = Vec::new();
+        for block in pending.into_iter().filter(|b| !b.window_bytes().is_empty()) {
+            if gaps.len() == roots {
+                break;
+            }
+            let Some(window) = block.window(n) else {
+                continue;
+            };
+            let mut slots = Vec::new();
+            for slot in window.slots() {
+                if slot.1 == GENESIS_ROUND || held.contains(&slot) {
+                    continue;
+                }
+                if !self
+                    .block_reader
+                    .get_blocks_at_authority_round(slot.0, slot.1)
+                    .is_empty()
+                {
+                    continue;
+                }
+                held.insert(slot);
+                slots.push(slot);
+            }
+            if slots.is_empty() {
+                continue;
+            }
+            let root = *block.reference();
+            let mut holders = Vec::new();
+            if root.authority != own {
+                holders.push(root.authority);
+            }
+            let dependents = self
+                .kpartial
+                .as_ref()
+                .and_then(|k| k.dependents.get(&root))
+                .into_iter()
+                .flatten()
+                .chain(self.waiting_on(&root));
+            for dependent in dependents {
+                if holders.len() == limit {
+                    break;
+                }
+                if dependent.authority != own && !holders.contains(&dependent.authority) {
+                    holders.push(dependent.authority);
+                }
+            }
+            gaps.push(WindowGap {
+                root,
+                slots,
+                holders,
+            });
+        }
+        gaps
+    }
+}
+
+/// Slots of a held block's window at which the replica holds no block ([`BlockManager::window_gaps`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowGap {
+    /// The held block whose window bitmap names the slots.
+    pub root: BlockReference,
+    /// The slots, `(author, round)`.
+    pub slots: Vec<(crate::authority::Authority, RoundNumber)>,
+    /// Authors that hold the root's window, its author first.
+    pub holders: Vec<crate::authority::Authority>,
 }
 
 #[cfg(test)]
@@ -649,6 +740,45 @@ mod tests {
                 .flatten()
                 .all(|m| m.round <= 2)
         );
+    }
+
+    #[test]
+    fn window_gaps_name_the_slots_held_by_no_block_nor_reference() {
+        let (mut manager, mut storage) = kpartial_manager(2);
+        // A block of round 6 whose window bitmap names every slot of rounds 3 to 5; only it is
+        // held. The slots of round 5 are its references, known missing; those of rounds 3 and 4
+        // are gaps, asked of its author.
+        let window: Vec<BlockReference> = rounds(3..=5).iter().map(|b| *b.reference()).collect();
+        let root = Data::new(
+            Block::new_for_test(
+                crate::authority::Authority::new(0),
+                6,
+                rounds(5..=5).iter().map(|b| *b.reference()).collect(),
+            )
+            .with_window(crate::window::Window::of(6, 4, 4, &window).encode()),
+        );
+        assert!(admitted(&mut manager, &mut storage, vec![root.clone()]).is_empty());
+        let own = crate::authority::Authority::new(3);
+        let gaps = manager.window_gaps(8, own, 4);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].root, *root.reference());
+        assert_eq!(gaps[0].holders, vec![crate::authority::Authority::new(0)]);
+        let mut slots: Vec<_> = gaps[0]
+            .slots
+            .iter()
+            .map(|(a, r)| (a.as_u64(), *r))
+            .collect();
+        slots.sort_by_key(|&(a, r)| (r, a));
+        assert_eq!(
+            slots,
+            (3..=4)
+                .flat_map(|r| (0..4).map(move |a| (a, r)))
+                .collect::<Vec<_>>()
+        );
+        // Once round 4 is held, its references name round 3, now missing by reference: no gap.
+        admitted(&mut manager, &mut storage, rounds(4..=4));
+        assert!(manager.missing_blocks()[1].contains(&BlockReference::new_test(1, 3)));
+        assert!(manager.window_gaps(8, own, 4).is_empty());
     }
 
     #[test]

@@ -420,6 +420,17 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                         break;
                     }
                 }
+                NetworkMessage::RequestWindow(root, slots) => {
+                    if slots.len() > MAXIMUM_BLOCK_REQUEST {
+                        break;
+                    }
+                    if disseminator
+                        .request_blocks(peer, Request::Window(root, slots))
+                        .is_none()
+                    {
+                        break;
+                    }
+                }
                 NetworkMessage::RequestVotes(claimed) => {
                     if claimed.len() > MAXIMUM_BLOCK_REQUEST {
                         break;

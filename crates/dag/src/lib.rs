@@ -20,4 +20,5 @@ pub mod storage;
 pub mod sync;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_util;
+pub mod window;
 pub(crate) use storage::wal;

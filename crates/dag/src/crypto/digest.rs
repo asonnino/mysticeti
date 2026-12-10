@@ -46,6 +46,7 @@ impl BlockDigest {
         round: RoundNumber,
         includes: &[BlockReference],
         claims: &[BlockReference],
+        window: &[u8],
         transactions: &[Transaction],
         timestamp_ns: u64,
     ) -> Self {
@@ -60,6 +61,9 @@ impl BlockDigest {
         for claim in claims {
             claim.crypto_hash(&mut hasher);
         }
+        // The window bitmap, after its length.
+        (window.len() as u64).crypto_hash(&mut hasher);
+        hasher.update(window);
         for tx in transactions {
             // Cast to u64 so the length prefix is platform-independent.
             (tx.as_bytes().len() as u64).crypto_hash(&mut hasher);
