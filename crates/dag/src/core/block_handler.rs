@@ -106,26 +106,15 @@ impl<C: Ctx> CommitHandler<C> {
     pub fn new(
         transaction_time: Arc<Mutex<HashMap<TransactionLocator, C::Instant>>>,
         metrics: Arc<Metrics>,
+        commit_interpreter: Linearizer,
     ) -> Self {
         Self {
-            commit_interpreter: Linearizer::new(),
+            commit_interpreter,
             committed_leaders: vec![],
             start_time: C::now(),
             transaction_time,
             metrics,
         }
-    }
-
-    /// Output committed leaders by the K-partial rule (see [`Linearizer::set_kpartial`]).
-    pub fn set_kpartial(
-        &mut self,
-        depth: u64,
-        output: u64,
-        validity: crate::committee::Stake,
-        committee: Arc<crate::committee::Committee>,
-    ) {
-        self.commit_interpreter
-            .set_kpartial(depth, output, validity, committee);
     }
 
     pub fn committed_leaders(&self) -> &[BlockReference] {

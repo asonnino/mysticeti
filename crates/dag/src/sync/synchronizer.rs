@@ -25,6 +25,7 @@ use crate::{
         net_sync::{self, NetworkSyncerInner},
         network::NetworkMessage,
         pull_control::PullControl,
+        queueing::QueueingMonitor,
     },
 };
 
@@ -34,8 +35,6 @@ pub struct SynchronizerParameters {
     pub sample_precision: Duration,
     pub grace_period: Duration,
     pub stream_interval: Duration,
-    /// See [`crate::config::SyncParameters::stream_backlog`].
-    pub stream_backlog: bool,
 }
 
 impl Default for SynchronizerParameters {
@@ -46,7 +45,6 @@ impl Default for SynchronizerParameters {
             sample_precision: Duration::from_secs(5),
             grace_period: Duration::from_secs(15),
             stream_interval: Duration::from_secs(1),
-            stream_backlog: false,
         }
     }
 }
@@ -79,6 +77,19 @@ pub enum Request {
     Window(BlockReference, Vec<(Authority, RoundNumber)>),
 }
 
+impl Request {
+    /// Whether the request names more blocks, slots or fragments than a peer answers.
+    fn too_long(&self) -> bool {
+        match self {
+            Self::Blocks(references) | Self::Votes(references) => {
+                references.len() > net_sync::MAXIMUM_BLOCK_REQUEST
+            }
+            Self::Fragments(_, indices) => indices.len() > net_sync::MAXIMUM_FRAGMENT_REQUEST,
+            Self::Window(_, slots) => slots.len() > net_sync::MAXIMUM_BLOCK_REQUEST,
+        }
+    }
+}
+
 /// Most requests from one peer queued for an answer; a request beyond them is dropped, and the
 /// peer asks again.
 const QUEUED_REQUESTS: usize = 16;
@@ -102,32 +113,28 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
         }
     }
 
-    pub async fn shutdown(mut self) {
-        let mut waiters = Vec::with_capacity(1 + self.other_blocks.len());
-        if let Some(handle) = self.own_blocks.take() {
-            C::abort(&handle);
-            waiters.push(handle);
+    pub async fn shutdown(self) {
+        let handles: Vec<_> = self
+            .own_blocks
+            .into_iter()
+            .chain(self.own_history)
+            .chain(self.other_blocks)
+            .chain(self.responder.map(|(_, handle)| handle))
+            .collect();
+        for handle in &handles {
+            C::abort(handle);
         }
-        if let Some(handle) = self.own_history.take() {
-            C::abort(&handle);
-            waiters.push(handle);
-        }
-        for handle in self.other_blocks {
-            C::abort(&handle);
-            waiters.push(handle);
-        }
-        if let Some((_, handle)) = self.responder.take() {
-            C::abort(&handle);
-            waiters.push(handle);
-        }
-        join_all(waiters).await;
+        join_all(handles).await;
     }
 
     /// Queue a request from `peer` for an answer by the responder task, without waiting: the
     /// connection keeps reading while the answers wait for room on the link. Two replicas that
     /// each waited to answer the other, with both links full, would stop reading for good.
-    /// `None` once the responder has stopped.
+    /// `None` once the responder has stopped, or if the request names too much.
     pub fn request_blocks(&mut self, peer: Authority, request: Request) -> Option<()> {
+        if request.too_long() {
+            return None;
+        }
         let (requests, _) = self.responder.get_or_insert_with(|| {
             let (sender, receiver) = mpsc::channel(QUEUED_REQUESTS);
             let handle = C::spawn(Self::respond(
@@ -171,8 +178,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                         for vote in inner.block_reader.get_blocks_by_round(claimed.round + 1) {
                             if vote.includes().contains(&claimed) {
                                 let message = NetworkMessage::Block(vote, inner.stamp());
-                                metrics.observe_message_sent(MessageKind::Response, &message);
-                                sender.send(message).await.ok()?
+                                send(&sender, &metrics, MessageKind::Response, message).await?
                             }
                         }
                     }
@@ -189,19 +195,18 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                             .next(),
                         None => None,
                     };
-                    let message = match block {
+                    let (kind, message) = match block {
                         Some(block) => {
                             let fragments = fragments::split(&block, |i| indices.contains(&i));
-                            NetworkMessage::Fragments(fragments, inner.stamp())
+                            let message = NetworkMessage::Fragments(fragments, inner.stamp());
+                            (MessageKind::Response, message)
                         }
-                        None => NetworkMessage::BlockNotFound(vec![reference]),
+                        None => (
+                            MessageKind::NotFound,
+                            NetworkMessage::BlockNotFound(vec![reference]),
+                        ),
                     };
-                    let kind = match message {
-                        NetworkMessage::Fragments(..) => MessageKind::Response,
-                        _ => MessageKind::NotFound,
-                    };
-                    metrics.observe_message_sent(kind, &message);
-                    sender.send(message).await.ok()?;
+                    send(&sender, &metrics, kind, message).await?;
                     continue;
                 }
             };
@@ -212,8 +217,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                 match stored_block {
                     Some(block) => {
                         let message = NetworkMessage::Block(block, inner.stamp());
-                        metrics.observe_message_sent(MessageKind::Response, &message);
-                        sender.send(message).await.ok()?
+                        send(&sender, &metrics, MessageKind::Response, message).await?
                     }
                     None => missing.push(reference),
                 }
@@ -226,24 +230,20 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                 missing.retain(|reference| !held.iter().any(|b| b.reference() == reference));
                 for block in held {
                     let message = NetworkMessage::Block(block, inner.stamp());
-                    metrics.observe_message_sent(MessageKind::Response, &message);
-                    sender.send(message).await.ok()?
+                    send(&sender, &metrics, MessageKind::Response, message).await?
                 }
             }
             let message = NetworkMessage::BlockNotFound(missing);
-            metrics.observe_message_sent(MessageKind::NotFound, &message);
-            sender.send(message).await.ok()?;
+            send(&sender, &metrics, MessageKind::NotFound, message).await?;
         }
         None
     }
 
     /// Stream the subscriber the replica's own blocks above `round`. Under the K-partial
-    /// designs, with the backlog streamed, a subscriber far behind (one that restarted, say)
-    /// needs only the last K rounds to admit current blocks: the stream starts K + 2 rounds
-    /// below the replica's latest block, and the subscriber asks for the history it skipped once
-    /// it has caught up (`RequestOwnRange`, [`Self::stream_history`]).
-    /// A subscribe renewed while the stream runs, from at most one round below the latest own
-    /// block, leaves the stream as it is: there is nothing to send again.
+    /// designs with the backlog streamed, the stream starts at most K + 2 rounds below the latest
+    /// own block, and the subscriber asks for the rounds it skipped later ([`Self::stream_history`]).
+    /// A subscribe from at most one round below the latest own block leaves a running stream as
+    /// it is.
     pub async fn disseminate_own_blocks(&mut self, round: RoundNumber) {
         let latest = self
             .inner
@@ -253,13 +253,10 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
         if self.own_blocks.is_some() && round + 1 >= latest {
             return;
         }
-        if let Some(existing) = self.own_blocks.take() {
-            C::abort(&existing);
-            existing.await.ok();
-        }
+        stop::<C>(self.own_blocks.take()).await;
         let mut from = round;
         if let Design::Kpartial { depth, .. } = self.inner.design
-            && self.parameters.stream_backlog
+            && self.inner.sync.stream_backlog
         {
             from = from.max(latest.saturating_sub(depth + 2));
         }
@@ -267,8 +264,8 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             self.sender.clone(),
             self.inner.clone(),
             from,
+            None,
             self.parameters.batch_size,
-            self.parameters.stream_backlog,
             self.metrics.clone(),
         ));
         self.own_blocks = Some(handle);
@@ -277,68 +274,48 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
     /// Stream the subscriber the replica's own blocks above `from` up to `until`, beside the
     /// live stream; a later request replaces an earlier one.
     pub async fn stream_history(&mut self, from: RoundNumber, until: RoundNumber) {
-        if let Some(existing) = self.own_history.take() {
-            C::abort(&existing);
-            existing.await.ok();
-        }
-        self.own_history = Some(C::spawn(Self::stream_own_range(
+        stop::<C>(self.own_history.take()).await;
+        self.own_history = Some(C::spawn(Self::stream_own_blocks(
             self.sender.clone(),
             self.inner.clone(),
             from,
-            until,
+            Some(until),
             self.parameters.batch_size,
             self.metrics.clone(),
         )));
     }
 
-    /// Stream the replica's own blocks above `round` up to `until`, batch after batch, then stop.
-    async fn stream_own_range(
-        to: mpsc::Sender<NetworkMessage>,
-        inner: Arc<NetworkSyncerInner<C, D>>,
-        mut round: RoundNumber,
-        until: RoundNumber,
-        batch_size: usize,
-        metrics: Arc<Metrics>,
-    ) -> Option<()> {
-        while round < until {
-            let blocks = inner.block_reader.get_own_blocks(round, batch_size);
-            if blocks.is_empty() {
-                return Some(());
-            }
-            for block in blocks {
-                if block.round() > until {
-                    return Some(());
-                }
-                round = block.round();
-                let message = NetworkMessage::Block(block, inner.stamp());
-                metrics.observe_message_sent(MessageKind::Push, &message);
-                to.send(message).await.ok()?;
-            }
-        }
-        Some(())
-    }
-
+    /// Stream the replica's own blocks above `round`, batch after batch: up to `until`, then
+    /// stop; or, without `until`, each new block as it is built.
     async fn stream_own_blocks(
         to: mpsc::Sender<NetworkMessage>,
         inner: Arc<NetworkSyncerInner<C, D>>,
         mut round: RoundNumber,
+        until: Option<RoundNumber>,
         batch_size: usize,
-        backlog: bool,
         metrics: Arc<Metrics>,
     ) -> Option<()> {
         loop {
             let notified = inner.notify.notified();
             let blocks = inner.block_reader.get_own_blocks(round, batch_size);
             let full = blocks.len() == batch_size;
+            if until.is_some() && blocks.is_empty() {
+                return Some(());
+            }
             for block in blocks {
+                if until.is_some_and(|until| block.round() > until) {
+                    return Some(());
+                }
                 round = block.round();
                 let message = NetworkMessage::Block(block, inner.stamp());
-                metrics.observe_message_sent(MessageKind::Push, &message);
-                to.send(message).await.ok()?;
+                send(&to, &metrics, MessageKind::Push, message).await?;
             }
-            // A full batch may leave more behind it: with a backlog, read on at once.
-            if !(backlog && full) {
-                notified.await
+            match until {
+                Some(until) if round >= until => return Some(()),
+                Some(_) => {}
+                // A full batch may leave more behind it: with a backlog, read on at once.
+                None if !(inner.sync.stream_backlog && full) => notified.await,
+                None => {}
             }
         }
     }
@@ -377,11 +354,29 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             for block in blocks {
                 round = block.round();
                 let message = NetworkMessage::Block(block, inner.stamp());
-                metrics.observe_message_sent(MessageKind::Relay, &message);
-                to.send(message).await.ok()?;
+                send(&to, &metrics, MessageKind::Relay, message).await?;
             }
             C::sleep(stream_interval).await;
         }
+    }
+}
+
+/// Count `message` as sent, of `kind`, and send it to `to`; `None` once `to` is closed.
+pub(crate) async fn send(
+    to: &mpsc::Sender<NetworkMessage>,
+    metrics: &Metrics,
+    kind: MessageKind,
+    message: NetworkMessage,
+) -> Option<()> {
+    metrics.observe_message_sent(kind, &message);
+    to.send(message).await.ok()
+}
+
+/// Abort the task of `handle`, if any, and wait for it to end.
+async fn stop<C: Ctx>(handle: Option<C::JoinHandle<Option<()>>>) {
+    if let Some(handle) = handle {
+        C::abort(&handle);
+        handle.await.ok();
     }
 }
 
@@ -512,16 +507,6 @@ struct Pull {
     asked: Option<(Authority, usize)>,
 }
 
-/// The share of a peer's queue of requests one want takes: a request names up to
-/// [`net_sync::MAXIMUM_BLOCK_REQUEST`] blocks or slots, but asks for the fragments of one block.
-fn queue_share(partial: bool) -> usize {
-    if partial {
-        net_sync::MAXIMUM_BLOCK_REQUEST
-    } else {
-        1
-    }
-}
-
 impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
     pub fn new(
         id: Authority,
@@ -584,13 +569,10 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
         }
     }
 
-    /// Request each missing block from the author of a block waiting for it, which held it when
-    /// it built on it, the latest such author first: at once when the replica is behind or the
-    /// block lies two rounds or more below its quorum round (it is not in flight: a gap in the
-    /// history of blocks already held), otherwise once the block has been missing for the pull
-    /// timer, which leaves time for a push in flight to arrive; again after each retry
-    /// interval, from the next such author; and no more once it is more than the pull depth
-    /// below the lowest undecided leader.
+    /// Request each missing block from its holders in turn, then from every peer: once it has
+    /// been missing for the pull timer (at once when the replica is behind or the block is two
+    /// rounds or more below the quorum round), again after each retry interval, and no more once
+    /// it is more than the pull depth below the lowest undecided leader.
     async fn pull_strategy(&mut self) {
         let Some(pull) = self.inner.sync.pull.clone().filter(|_| self.enable) else {
             return;
@@ -603,7 +585,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             .decoder()
             .prune_below(state.quorum_round.saturating_sub(keep));
         self.send_symbols(state.quorum_round, now);
-        let wants: Vec<(Want, Vec<Authority>)> = state
+        let mut wants: Vec<(Want, Vec<Authority>)> = state
             .missing
             .into_iter()
             .map(|(reference, holders)| (Want::Block(reference), holders))
@@ -617,7 +599,6 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
         // The gaps in the windows of held blocks, by their bitmaps: each slot from the root's
         // holders, rotated by its place in the gap, so that one gap is asked of several holders
         // at once.
-        let mut wants = wants;
         for gap in state.gaps {
             for (i, (author, round)) in gap.slots.into_iter().enumerate() {
                 let mut holders = gap.holders.clone();
@@ -670,10 +651,12 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             for (_, response_time) in arrived {
                 control.arrived(response_time);
             }
-        }
-
-        if let Some(control) = self.control.as_mut() {
-            control.tick(now, || self.inner.queueing.take_mean());
+            control.tick(now, || {
+                self.inner
+                    .queueing
+                    .as_ref()
+                    .and_then(QueueingMonitor::take_mean)
+            });
         }
         let timer = Duration::from_millis(pull.timer_ms);
         // The share of each peer's queue of requests taken by requests still in flight: a peer
@@ -732,14 +715,10 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             if budget == Some(0) {
                 continue;
             }
-            // The holders known (or the block's author), each tried twice in turn; then every
-            // connected peer in turn: in a sparse DAG a block may be referenced by its
-            // author's next block alone, and its author may be gone or lossy, while most peers
-            // hold it. From the candidate this try rotates to, the first the replica is
-            // connected to: a holder that crashed would otherwise be chosen again at every try.
-            // The turn over every peer starts at a peer that depends on the slot, so that the
-            // wants of a replica far behind spread over the peers rather than fill one peer's
-            // queue of requests, which drops what does not fit.
+            // The holders known (or the block's author), each tried twice in turn, then every
+            // peer in turn from a place that depends on the slot, so that many wants spread over
+            // the peers; of these, from the one this try rotates to, the first connected with
+            // room in its queue.
             let mut known = holders.clone();
             if known.is_empty() {
                 known.push(reference.authority);
@@ -762,7 +741,13 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                 }
                 peers
             };
-            let share = queue_share(partial.contains(&reference));
+            // A request names up to `MAXIMUM_BLOCK_REQUEST` blocks or slots, but asks for the
+            // fragments of one block.
+            let share = if partial.contains(&reference) {
+                net_sync::MAXIMUM_BLOCK_REQUEST
+            } else {
+                1
+            };
             let Some(peer) = candidates.into_iter().find(|peer| {
                 *peer != self.id
                     && self.senders.contains_key(peer)
@@ -798,22 +783,27 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             let Some(sender) = self.senders.get(&peer) else {
                 continue;
             };
-            let (slots, wants): (Vec<Want>, Vec<Want>) = wants
-                .into_iter()
-                .partition(|want| matches!(want, Want::Slot(..)));
-            let (blocks, votes): (Vec<Want>, Vec<Want>) = wants
-                .into_iter()
-                .partition(|want| matches!(want, Want::Block(_)));
-            // The slots of one root's window in one request.
             let mut by_root: BTreeMap<BlockReference, Vec<Want>> = BTreeMap::new();
-            for want in slots {
-                by_root.entry(want.reference()).or_default().push(want);
+            let mut parts: Vec<(Want, Vec<u16>)> = Vec::new();
+            let (mut blocks, mut votes) = (Vec::new(), Vec::new());
+            {
+                let reassembly = self.inner.fragments();
+                for want in wants {
+                    match want {
+                        Want::Slot(root, ..) => by_root.entry(root).or_default().push(want),
+                        Want::Votes(_) => votes.push(want),
+                        Want::Block(reference) => match reassembly.missing(&reference) {
+                            Some(missing) => parts.push((want, missing)),
+                            None => blocks.push(want),
+                        },
+                    }
+                }
             }
+            // The slots of one root's window in one request; for a block held in part, the
+            // fragments it lacks; then the blocks, then the votes.
+            let mut messages: Vec<(NetworkMessage, MessageKind, Vec<Want>)> = Vec::new();
             for (root, wants) in by_root {
                 for chunk in wants.chunks(net_sync::MAXIMUM_BLOCK_REQUEST) {
-                    let Ok(permit) = sender.try_reserve() else {
-                        break;
-                    };
                     let slots = chunk
                         .iter()
                         .filter_map(|want| match want {
@@ -822,82 +812,32 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                         })
                         .collect();
                     let message = NetworkMessage::RequestWindow(root, slots);
-                    self.metrics
-                        .observe_message_sent(MessageKind::Request, &message);
-                    permit.send(message);
-                    self.metrics.inc_block_sync_requests_sent(peer);
-                    for want in chunk {
-                        let entry = self.pulls.get_mut(want).expect("requested");
-                        entry.tries += 1;
-                        entry.sent_at = now;
-                        entry.next_at = now
-                            + match &self.control {
-                                Some(control) => {
-                                    control.retry_after(entry.tries, pull.backoff_after)
-                                }
-                                None => pull.retry_after(entry.tries),
-                            };
-                    }
+                    messages.push((message, MessageKind::Request, chunk.to_vec()));
                 }
             }
-            // A block held in part: ask for the fragments it lacks, one request per block.
-            let (partial, blocks): (Vec<(Want, Vec<u16>)>, Vec<(Want, Option<Vec<u16>>)>) = {
-                let reassembly = self.inner.fragments();
-                let (partial, whole): (Vec<_>, Vec<_>) = blocks
-                    .into_iter()
-                    .map(|want| (want, reassembly.missing(&want.reference())))
-                    .partition(|(_, missing)| missing.is_some());
-                (
-                    partial
-                        .into_iter()
-                        .map(|(want, missing)| (want, missing.expect("partial")))
-                        .collect(),
-                    whole,
-                )
-            };
-            let blocks: Vec<Want> = blocks.into_iter().map(|(want, _)| want).collect();
-            for (want, missing) in partial {
-                let Ok(permit) = sender.try_reserve() else {
-                    break;
-                };
+            for (want, missing) in parts {
                 let message = NetworkMessage::RequestFragments(want.reference(), missing);
-                self.metrics
-                    .observe_message_sent(MessageKind::Request, &message);
-                permit.send(message);
-                self.metrics.inc_block_sync_requests_sent(peer);
-                let entry = self.pulls.get_mut(&want).expect("requested");
-                entry.tries += 1;
-                entry.sent_at = now;
-                entry.next_at = now
-                    + match &self.control {
-                        Some(control) => control.retry_after(entry.tries, pull.backoff_after),
-                        None => pull.retry_after(entry.tries),
-                    };
+                messages.push((message, MessageKind::Request, vec![want]));
             }
-            let chunks = blocks
-                .chunks(net_sync::MAXIMUM_BLOCK_REQUEST)
-                .chain(votes.chunks(net_sync::MAXIMUM_BLOCK_REQUEST));
-            for chunk in chunks {
+            for chunk in blocks.chunks(net_sync::MAXIMUM_BLOCK_REQUEST) {
+                let message =
+                    NetworkMessage::RequestBlocks(chunk.iter().map(Want::reference).collect());
+                messages.push((message, MessageKind::Request, chunk.to_vec()));
+            }
+            for chunk in votes.chunks(net_sync::MAXIMUM_BLOCK_REQUEST) {
+                let message =
+                    NetworkMessage::RequestVotes(chunk.iter().map(Want::reference).collect());
+                messages.push((message, MessageKind::RequestVotes, chunk.to_vec()));
+            }
+            for (message, kind, wants) in messages {
                 let Ok(permit) = sender.try_reserve() else {
                     break;
-                };
-                let references: Vec<BlockReference> = chunk.iter().map(Want::reference).collect();
-                let (message, kind) = match chunk[0] {
-                    Want::Block(_) => (
-                        NetworkMessage::RequestBlocks(references),
-                        MessageKind::Request,
-                    ),
-                    Want::Votes(_) => (
-                        NetworkMessage::RequestVotes(references),
-                        MessageKind::RequestVotes,
-                    ),
-                    Want::Slot(..) => unreachable!("slots are asked for by window"),
                 };
                 self.metrics.observe_message_sent(kind, &message);
                 permit.send(message);
                 self.metrics.inc_block_sync_requests_sent(peer);
-                for want in chunk {
-                    let entry = self.pulls.get_mut(want).expect("requested");
+                for want in wants {
+                    let entry = self.pulls.get_mut(&want).expect("requested");
                     entry.tries += 1;
                     entry.sent_at = now;
                     entry.next_at = now
@@ -921,12 +861,14 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             loss.quorum(quorum_round);
         }
         let lowest = quorum_round.saturating_sub(coding.keep_rounds);
-        // Both lists come sorted by reference: the stored by round and then author and digest.
-        let noted = self.inner.decoder().whole_between(lowest, quorum_round + 2);
-        let stored: Vec<Data<Block>> = (lowest..=quorum_round + 2)
-            .flat_map(|round| self.inner.block_reader.get_blocks_by_round(round))
-            .collect();
-        let held = merge_by_reference(noted, stored);
+        // The blocks noted and stored, by reference without repeats.
+        let mut held = self.inner.decoder().whole_between(lowest, quorum_round + 2);
+        held.extend(
+            (lowest..=quorum_round + 2)
+                .flat_map(|round| self.inner.block_reader.get_blocks_by_round(round)),
+        );
+        held.sort_by_key(|block| *block.reference());
+        held.dedup_by_key(|block| *block.reference());
         for block in &held {
             self.symbols.seen.entry(*block.reference()).or_insert(now);
         }
@@ -935,7 +877,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             .retain(|reference, _| reference.round >= lowest);
         self.symbols.triggered.retain(|(round, _)| *round >= lowest);
         let committee = &self.inner.committee;
-        let validity = committee.total_stake() - self.inner.quorum_threshold + 1;
+        let validity = committee.validity_threshold(self.inner.quorum_threshold);
         let mut by_round: BTreeMap<RoundNumber, BTreeSet<Authority>> = BTreeMap::new();
         for block in &held {
             if block.author() != self.id {
@@ -1176,25 +1118,5 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             }
         }
         None
-    }
-}
-
-/// The blocks of `a` and `b`, each sorted by reference, merged in that order without repeats.
-fn merge_by_reference(a: Vec<Data<Block>>, b: Vec<Data<Block>>) -> Vec<Data<Block>> {
-    let mut out: Vec<Data<Block>> = Vec::with_capacity(a.len() + b.len());
-    let (mut a, mut b) = (a.into_iter().peekable(), b.into_iter().peekable());
-    loop {
-        let next = match (a.peek(), b.peek()) {
-            (Some(x), Some(y)) if x.reference() <= y.reference() => a.next(),
-            (Some(_), Some(_)) => b.next(),
-            (Some(_), None) => a.next(),
-            (None, _) => b.next(),
-        };
-        let Some(block) = next else {
-            return out;
-        };
-        if out.last().is_none_or(|last| last.reference() != block.reference()) {
-            out.push(block);
-        }
     }
 }

@@ -14,7 +14,7 @@ use crate::{
 
 use self::{
     block_store::{OwnBlockData, WAL_ENTRY_BLOCK, WAL_ENTRY_COMMIT, WAL_ENTRY_PAYLOAD},
-    wal::{WalWriter, open_file_for_wal, walf},
+    wal::{WalReader, WalWriter, open_file_for_wal, walf},
 };
 
 pub use self::block_store::{BlockReader, CommitData};
@@ -35,18 +35,8 @@ impl Storage {
         metrics: Arc<Metrics>,
         committee: &Committee,
     ) -> io::Result<(Self, RecoveredState)> {
-        let wal_file = open_file_for_wal(wal_path)?;
-        let (wal_writer, wal_reader) = walf(wal_file)?;
-        let (reader, recovered) =
-            BlockReader::open(authority, wal_reader, &wal_writer, metrics, committee);
-        Ok((
-            Self {
-                wal_writer,
-                reader,
-                commits: None,
-            },
-            recovered,
-        ))
+        let wal = walf(open_file_for_wal(wal_path)?)?;
+        Ok(Self::from_wal(authority, wal, metrics, committee, None))
     }
 
     /// Open an ephemeral [`Storage`] backed by an anonymous tempfile that is removed
@@ -57,17 +47,8 @@ impl Storage {
         committee: &Committee,
     ) -> (Self, RecoveredState) {
         let file = tempfile::tempfile().expect("Failed to create temp file");
-        let (wal_writer, wal_reader) = walf(file).expect("Failed to open wal");
-        let (reader, recovered) =
-            BlockReader::open(authority, wal_reader, &wal_writer, metrics, committee);
-        (
-            Self {
-                wal_writer,
-                reader,
-                commits: None,
-            },
-            recovered,
-        )
+        let wal = walf(file).expect("Failed to open wal");
+        Self::from_wal(authority, wal, metrics, committee, None)
     }
 
     /// Open a [`Storage`] that holds every block in memory and writes nothing to disk: its
@@ -77,17 +58,31 @@ impl Storage {
         metrics: Arc<Metrics>,
         committee: &Committee,
     ) -> (Self, RecoveredState) {
-        let (wal_writer, wal_reader) = wal::discarding();
+        Self::from_wal(
+            authority,
+            wal::discarding(),
+            metrics,
+            committee,
+            Some(Vec::new()),
+        )
+    }
+
+    /// The storage over `wal`, with the state recovered from it.
+    fn from_wal(
+        authority: Authority,
+        (wal_writer, wal_reader): (WalWriter, WalReader),
+        metrics: Arc<Metrics>,
+        committee: &Committee,
+        commits: Option<Vec<Vec<u8>>>,
+    ) -> (Self, RecoveredState) {
         let (reader, recovered) =
             BlockReader::open(authority, wal_reader, &wal_writer, metrics, committee);
-        (
-            Self {
-                wal_writer,
-                reader,
-                commits: Some(Vec::new()),
-            },
-            recovered,
-        )
+        let storage = Self {
+            wal_writer,
+            reader,
+            commits,
+        };
+        (storage, recovered)
     }
 
     #[cfg(any(test, feature = "test-utils"))]

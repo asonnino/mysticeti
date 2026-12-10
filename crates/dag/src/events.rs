@@ -24,16 +24,10 @@ pub struct BlockId {
 
 impl From<&BlockReference> for BlockId {
     fn from(reference: &BlockReference) -> Self {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut digest = String::with_capacity(2 * reference.digest.as_ref().len());
-        for byte in reference.digest.as_ref() {
-            digest.push(HEX[(byte >> 4) as usize] as char);
-            digest.push(HEX[(byte & 15) as usize] as char);
-        }
         Self {
             author: reference.authority,
             round: reference.round,
-            digest,
+            digest: hex::encode(reference.digest),
         }
     }
 }
@@ -123,23 +117,22 @@ impl Event {
     pub fn decided(node: Authority, status: &LeaderStatus, time_ns: u64) -> Option<Self> {
         let (decision, block) = match status {
             LeaderStatus::DirectCommit(block, DirectCommitPath::Fast) => {
-                (Decision::FastCommit, Some(BlockId::from(block.reference())))
+                (Decision::FastCommit, Some(block))
             }
             LeaderStatus::DirectCommit(block, DirectCommitPath::Slow) => {
-                (Decision::SlowCommit, Some(BlockId::from(block.reference())))
+                (Decision::SlowCommit, Some(block))
             }
-            LeaderStatus::IndirectCommit(block, IndirectCommitPath::Certificate) => (
-                Decision::IndirectCommitCertificate,
-                Some(BlockId::from(block.reference())),
-            ),
-            LeaderStatus::IndirectCommit(block, IndirectCommitPath::WeakQuorum) => (
-                Decision::IndirectCommitWeak,
-                Some(BlockId::from(block.reference())),
-            ),
+            LeaderStatus::IndirectCommit(block, IndirectCommitPath::Certificate) => {
+                (Decision::IndirectCommitCertificate, Some(block))
+            }
+            LeaderStatus::IndirectCommit(block, IndirectCommitPath::WeakQuorum) => {
+                (Decision::IndirectCommitWeak, Some(block))
+            }
             LeaderStatus::DirectSkip(..) => (Decision::DirectSkip, None),
             LeaderStatus::IndirectSkip(..) => (Decision::IndirectSkip, None),
             LeaderStatus::Undecided(..) => return None,
         };
+        let block = block.map(|block| BlockId::from(block.reference()));
         Some(Self::Decided {
             node,
             leader: status.authority(),

@@ -39,12 +39,6 @@ pub struct Stamp {
     pub report: Option<Report>,
 }
 
-impl From<Duration> for Stamp {
-    fn from(at: Duration) -> Self {
-        Self { at, report: None }
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 pub enum NetworkMessage {
     SubscribeOwnFrom(RoundNumber), // subscribe from round number excluding

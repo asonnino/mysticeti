@@ -11,7 +11,7 @@ use crate::{
     block::{Block, BlockReference, RoundNumber},
     committee::Committee,
     committee::Stake,
-    config::{AdaptivePull, Design, SyncParameters},
+    config::{Design, SyncParameters},
     consensus::{CommittedSubDag, DagConsensus},
     context::{Ctx, ctx_select},
     core::{
@@ -31,7 +31,7 @@ use crate::{
         loss::Loss,
         network::{Connection, Network, NetworkMessage, Stamp},
         queueing::QueueingMonitor,
-        synchronizer::{BlockDisseminator, BlockFetcher, Request, SynchronizerParameters},
+        synchronizer::{self, BlockDisseminator, BlockFetcher, Request},
     },
 };
 
@@ -69,8 +69,9 @@ pub struct NetworkSyncerInner<C: Ctx, D: DagConsensus> {
     pub(crate) sync: SyncParameters,
     /// The shape of the DAG, which `Block::verify` checks.
     pub(crate) design: Design,
-    /// The queueing delay of the blocks that arrive, for the pull's congestion control.
-    pub(crate) queueing: QueueingMonitor,
+    /// With adaptive pull, the queueing delay of the blocks that arrive, for the pull's
+    /// congestion control.
+    pub(crate) queueing: Option<QueueingMonitor>,
     /// The blocks held in part, whose missing fragments the pull asks for.
     pub(crate) fragments: std::sync::Mutex<Reassembly>,
     /// The blocks held whole in recent rounds, and, when the sync parameters configure coding,
@@ -126,15 +127,16 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
             crypto,
             round_timeout,
             design,
-            queueing: QueueingMonitor::new(
-                committee_size,
-                Duration::from_millis(
-                    sync.pull
-                        .as_ref()
-                        .and_then(|pull| pull.adaptive.as_ref())
-                        .map_or(AdaptivePull::default().base_window_ms, |a| a.base_window_ms),
-                ),
-            ),
+            queueing: sync
+                .pull
+                .as_ref()
+                .and_then(|pull| pull.adaptive.as_ref())
+                .map(|adaptive| {
+                    QueueingMonitor::new(
+                        committee_size,
+                        Duration::from_millis(adaptive.base_window_ms),
+                    )
+                }),
             loss: sync.coding.as_ref().and_then(|coding| {
                 let adaptive = coding.adaptive.clone()?;
                 Some(std::sync::Mutex::new(Loss::new(
@@ -248,23 +250,24 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
             .block_reader
             .last_seen_by_authority(Authority::from(connection.peer_id));
         let subscribe = NetworkMessage::SubscribeOwnFrom(last_seen);
-        metrics.observe_message_sent(MessageKind::Subscribe, &subscribe);
-        connection.sender.send(subscribe).await.ok()?;
+        synchronizer::send(
+            &connection.sender,
+            &metrics,
+            MessageKind::Subscribe,
+            subscribe,
+        )
+        .await?;
 
         let mut disseminator = BlockDisseminator::new(
             connection.sender.clone(),
             inner.clone(),
-            SynchronizerParameters {
-                stream_backlog: inner.sync.stream_backlog,
-                ..Default::default()
-            },
+            Default::default(),
             metrics.clone(),
         );
 
-        let id = Authority::from(connection.peer_id);
-        inner.syncer.authority_connection(id, true).await;
+        let peer = Authority::from(connection.peer_id);
+        inner.syncer.authority_connection(peer, true).await;
 
-        let peer = id;
         let resubscribe = inner.sync.resubscribe_ms.map(Duration::from_millis);
         // Under the K-partial designs a peer streams a subscriber far behind its recent blocks
         // first; the history it skipped, above `last_seen` and below the first of its blocks
@@ -346,20 +349,10 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                             first_from_peer = Some(block.round());
                         }
                     }
-                    if inner
-                        .sync
-                        .pull
-                        .as_ref()
-                        .is_some_and(|p| p.adaptive.is_some())
-                    {
-                        inner.queueing.observe(peer, C::timestamp_utc(), sent_at.at);
+                    if let Some(queueing) = &inner.queueing {
+                        queueing.observe(peer, C::timestamp_utc(), sent_at.at);
                     }
-                    if let Err(e) = block.verify(
-                        &inner.committee,
-                        inner.quorum_threshold,
-                        &inner.crypto,
-                        inner.design,
-                    ) {
+                    if let Err(e) = inner.verify(&block) {
                         tracing::warn!(
                             "Rejected incorrect block {} from {}: {:?}",
                             block.reference(),
@@ -378,26 +371,19 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                     inner.decoder().note_whole(&block);
                     inner.syncer.add_blocks(vec![block]).await;
                     // A block held now may let symbols that cover it decode others.
-                    let decoded = inner.decode(&metrics);
-                    if !decoded.is_empty() {
-                        inner.take_fragments(decoded, true, &metrics).await;
-                    }
+                    inner.decode_and_take(&metrics).await;
                 }
                 NetworkMessage::Fragments(fragments, sent_at) => {
                     let push = fragments
                         .first()
                         .map(|f| (f.reference, f.count, fragments.len() as u16, None));
                     inner.heard(peer, sent_at, push);
-                    if fragments
-                        .first()
-                        .is_some_and(|f| f.reference.authority == peer)
-                        && inner
-                            .sync
-                            .pull
-                            .as_ref()
-                            .is_some_and(|p| p.adaptive.is_some())
+                    if let Some(queueing) = &inner.queueing
+                        && fragments
+                            .first()
+                            .is_some_and(|f| f.reference.authority == peer)
                     {
-                        inner.queueing.observe(peer, C::timestamp_utc(), sent_at.at);
+                        queueing.observe(peer, C::timestamp_utc(), sent_at.at);
                     }
                     let fragments = fragments.into_iter().map(|f| (f, peer)).collect();
                     let complete = inner.take_fragments(fragments, false, &metrics).await;
@@ -421,55 +407,30 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                             }
                         }
                     }
-                    let decoded = inner.decode(&metrics);
-                    if !decoded.is_empty() {
-                        inner.take_fragments(decoded, true, &metrics).await;
-                    }
+                    inner.decode_and_take(&metrics).await;
                 }
+                // A request that names too much ends the connection.
                 NetworkMessage::RequestFragments(reference, indices) => {
-                    if indices.len() > MAXIMUM_FRAGMENT_REQUEST {
-                        break;
-                    }
-                    if disseminator
-                        .request_blocks(peer, Request::Fragments(reference, indices))
-                        .is_none()
-                    {
+                    let request = Request::Fragments(reference, indices);
+                    if disseminator.request_blocks(peer, request).is_none() {
                         break;
                     }
                 }
                 NetworkMessage::RequestBlocks(references) => {
-                    if references.len() > MAXIMUM_BLOCK_REQUEST {
-                        // Terminate connection on receiving invalid message.
-                        break;
-                    }
-                    let authority = Authority::from(connection.peer_id);
-                    if disseminator
-                        .request_blocks(authority, Request::Blocks(references))
-                        .is_none()
-                    {
+                    let request = Request::Blocks(references);
+                    if disseminator.request_blocks(peer, request).is_none() {
                         break;
                     }
                 }
                 NetworkMessage::RequestWindow(root, slots) => {
-                    if slots.len() > MAXIMUM_BLOCK_REQUEST {
-                        break;
-                    }
-                    if disseminator
-                        .request_blocks(peer, Request::Window(root, slots))
-                        .is_none()
-                    {
+                    let request = Request::Window(root, slots);
+                    if disseminator.request_blocks(peer, request).is_none() {
                         break;
                     }
                 }
                 NetworkMessage::RequestVotes(claimed) => {
-                    if claimed.len() > MAXIMUM_BLOCK_REQUEST {
-                        break;
-                    }
-                    let authority = Authority::from(connection.peer_id);
-                    if disseminator
-                        .request_blocks(authority, Request::Votes(claimed))
-                        .is_none()
-                    {
+                    let request = Request::Votes(claimed);
+                    if disseminator.request_blocks(peer, request).is_none() {
                         break;
                     }
                 }
@@ -478,9 +439,9 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                 }
             }
         }
-        inner.syncer.authority_connection(id, false).await;
+        inner.syncer.authority_connection(peer, false).await;
         disseminator.shutdown().await;
-        block_fetcher.remove_authority(id).await;
+        block_fetcher.remove_authority(peer).await;
         None
     }
 
@@ -580,11 +541,10 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncerInner<C, D> {
     /// take that in too. The blocks completed.
     async fn take_fragments(
         &self,
-        fragments: Vec<(Fragment, Authority)>,
+        mut fragments: Vec<(Fragment, Authority)>,
         decoded: bool,
         metrics: &Metrics,
     ) -> Vec<Data<Block>> {
-        let mut fragments = fragments;
         let mut taken = Vec::new();
         // Decoded fragments may complete blocks that let more be decoded: a few passes.
         for pass in 0..4 {
@@ -612,12 +572,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncerInner<C, D> {
             // A block put together from fragments of several senders, or decoded: an incorrect
             // one is dropped, without blaming a sender.
             complete.retain(|(block, _)| {
-                let verified = block.verify(
-                    &self.committee,
-                    self.quorum_threshold,
-                    &self.crypto,
-                    self.design,
-                );
+                let verified = self.verify(block);
                 if let Err(e) = &verified {
                     tracing::warn!("Rejected reassembled block {}: {e:?}", block.reference());
                 }
@@ -646,6 +601,24 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncerInner<C, D> {
             }
         }
         taken
+    }
+
+    /// Check `block` against the committee and the shape of the DAG.
+    fn verify(&self, block: &Block) -> eyre::Result<()> {
+        block.verify(
+            &self.committee,
+            self.quorum_threshold,
+            &self.crypto,
+            self.design,
+        )
+    }
+
+    /// Take in the fragments the symbols held determine, with coding.
+    async fn decode_and_take(&self, metrics: &Metrics) {
+        let decoded = self.decode(metrics);
+        if !decoded.is_empty() {
+            self.take_fragments(decoded, true, metrics).await;
+        }
     }
 
     /// Record that `block` is held whole, from `from` by `via`.

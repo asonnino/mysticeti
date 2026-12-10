@@ -1,21 +1,9 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The window bitmap a block carries (sparse K-partial plan, P6): for the block of round `r`, the
-//! slots `(author, round)` of the blocks within its window, the blocks it reaches by references
-//! down to round `r - K - 1`, as `K + 2` rows of `n` bits, row `i` for round `r - i`. A hint for
-//! pulls, not a validity condition: a receiver holding the block asks for the window's blocks it
-//! lacks in one request.
-//!
-//! Encoding. The two top rows are not sent: the block's own round holds no block of the window,
-//! and the round below holds exactly the block's references there, which the block carries. Each
-//! lower row is sent as itself or XORed with the row above, whichever runs shorter (the rows of
-//! a dense window are nearly full, so a full row below a scattered one runs short as itself).
-//! A flag byte, the row count (all rows) as a varint, then either the lower rows raw (`n` bits
-//! each, packed) or a mask (one bit per lower row: XORed with the row above) and each lower row
-//! as alternating run lengths (varints, starting with a run of zeros); the shorter of the two.
-//! The decoder rejects a row count above [`MAX_ROWS`], runs that overrun a row, and trailing
-//! bytes.
+//! The window bitmap a block of round `r` carries: `K + 2` rows of `n` bits, row `i` marking the
+//! authors of the blocks it reaches by references at round `r - i`. Its two top rows are not
+//! sent, and each lower row is sent raw or as run lengths, XORed with the row above when shorter.
 
 use std::collections::HashSet;
 
@@ -91,21 +79,7 @@ impl Window {
         }
         let mut runs = vec![RUNS];
         varint(&mut runs, self.rows.len() as u64);
-        let mut mask = vec![0u8; lower.len().div_ceil(8)];
-        let mut body = Vec::new();
-        for (i, row) in lower.iter().enumerate() {
-            let plain = run_lengths(row.iter().copied());
-            let above = &self.rows[i + 1];
-            let xored = run_lengths(row.iter().zip(above).map(|(a, b)| a ^ b));
-            if xored.len() < plain.len() {
-                mask[i / 8] |= 1 << (i % 8);
-                body.extend(xored);
-            } else {
-                body.extend(plain);
-            }
-        }
-        runs.extend(mask);
-        runs.extend(body);
+        encode_runs(lower, self.rows.get(1).map(Vec::as_slice), &mut runs);
         if runs.len() < raw.len() { runs } else { raw }
     }
 
@@ -135,30 +109,7 @@ impl Window {
                 }
             }
             RUNS => {
-                let (mask, body) = rest.split_at_checked(lower.div_ceil(8))?;
-                rest = body;
-                for i in 0..lower {
-                    let row = i + 2;
-                    let mut at = 0usize;
-                    let mut value = false;
-                    while at < n {
-                        let run = read_varint(&mut rest)? as usize;
-                        if run > n - at {
-                            return None;
-                        }
-                        for bit in &mut window.rows[row][at..at + run] {
-                            *bit = value;
-                        }
-                        at += run;
-                        value = !value;
-                    }
-                    if mask[i / 8] >> (i % 8) & 1 == 1 {
-                        let (done, current) = window.rows.split_at_mut(row);
-                        for (bit, above) in current[0].iter_mut().zip(&done[row - 1]) {
-                            *bit ^= above;
-                        }
-                    }
-                }
+                decode_runs(&mut rest, &mut window.rows, rows.min(2))?;
                 if !rest.is_empty() {
                     return None;
                 }
@@ -174,21 +125,7 @@ impl Window {
 pub fn encode_rows(rows: &[Vec<bool>]) -> Vec<u8> {
     let mut out = Vec::new();
     varint(&mut out, rows.len() as u64);
-    let mut mask = vec![0u8; rows.len().div_ceil(8)];
-    let mut body = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        let plain = run_lengths(row.iter().copied());
-        let xored = (i > 0).then(|| run_lengths(row.iter().zip(&rows[i - 1]).map(|(a, b)| a ^ b)));
-        match xored {
-            Some(xored) if xored.len() < plain.len() => {
-                mask[i / 8] |= 1 << (i % 8);
-                body.extend(xored);
-            }
-            _ => body.extend(plain),
-        }
-    }
-    out.extend(mask);
-    out.extend(body);
+    encode_runs(rows, None, &mut out);
     out
 }
 
@@ -199,34 +136,74 @@ pub fn decode_rows(n: usize, bytes: &[u8]) -> Option<Vec<Vec<bool>>> {
     if count > MAX_ROWS {
         return None;
     }
-    let (mask, body) = rest.split_at_checked(count.div_ceil(8))?;
-    rest = body;
     let mut rows = vec![vec![false; n]; count];
-    for i in 0..count {
-        let mut at = 0usize;
-        let mut value = false;
-        while at < n {
-            let run = read_varint(&mut rest)? as usize;
-            if run > n - at {
-                return None;
+    decode_runs(&mut rest, &mut rows, 0)?;
+    rest.is_empty().then_some(rows)
+}
+
+/// Append to `out` a mask of the rows XORed with the row above (the first with `above`), then
+/// each row's runs, as itself or XORed, whichever is shorter.
+fn encode_runs(rows: &[Vec<bool>], above: Option<&[bool]>, out: &mut Vec<u8>) {
+    let mut mask = vec![0u8; rows.len().div_ceil(8)];
+    let mut body = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let plain = run_lengths(row.iter().copied());
+        let above = if i == 0 {
+            above
+        } else {
+            Some(&rows[i - 1][..])
+        };
+        let xored = above.map(|above| run_lengths(row.iter().zip(above).map(|(a, b)| a ^ b)));
+        match xored {
+            Some(xored) if xored.len() < plain.len() => {
+                mask[i / 8] |= 1 << (i % 8);
+                body.extend(xored);
             }
-            for bit in &mut rows[i][at..at + run] {
-                *bit = value;
-            }
-            at += run;
-            value = !value;
-        }
-        if mask[i / 8] >> (i % 8) & 1 == 1 {
-            if i == 0 {
-                return None;
-            }
-            let (done, current) = rows.split_at_mut(i);
-            for (bit, above) in current[0].iter_mut().zip(&done[i - 1]) {
-                *bit ^= above;
-            }
+            _ => body.extend(plain),
         }
     }
-    rest.is_empty().then_some(rows)
+    out.extend(mask);
+    out.extend(body);
+}
+
+/// Read into `rows[first..]` what [`encode_runs`] wrote, the row above the first being
+/// `rows[first - 1]`; `None` if malformed.
+fn decode_runs(rest: &mut &[u8], rows: &mut [Vec<bool>], first: usize) -> Option<()> {
+    let count = rows.len() - first;
+    let (mask, body) = rest.split_at_checked(count.div_ceil(8))?;
+    *rest = body;
+    for i in 0..count {
+        let row = first + i;
+        read_row(rest, &mut rows[row])?;
+        if mask[i / 8] >> (i % 8) & 1 == 1 {
+            let (done, current) = rows.split_at_mut(row);
+            xor(&mut current[0], done.last()?);
+        }
+    }
+    Some(())
+}
+
+/// Read the alternating run lengths of `row` from `rest`; `None` if they overrun it.
+fn read_row(rest: &mut &[u8], row: &mut [bool]) -> Option<()> {
+    let mut at = 0;
+    let mut value = false;
+    while at < row.len() {
+        let run = read_varint(rest)? as usize;
+        if run > row.len() - at {
+            return None;
+        }
+        row[at..at + run].fill(value);
+        at += run;
+        value = !value;
+    }
+    Some(())
+}
+
+/// XOR `above` into `row`.
+fn xor(row: &mut [bool], above: &[bool]) {
+    for (bit, above) in row.iter_mut().zip(above) {
+        *bit ^= above;
+    }
 }
 
 /// The alternating run lengths of `bits`, starting with a run of zeros, as varints.
@@ -363,6 +340,29 @@ mod tests {
         assert!(
             decode_rows(50, &[1, 1, 50]).is_none(),
             "the first row XORed"
+        );
+    }
+
+    #[test]
+    fn the_encodings_are_fixed() {
+        let mut set = vec![(1, 1), (1, 4), (1, 9)];
+        set.extend((2..5).flat_map(|row| {
+            (0..30)
+                .filter(move |&a| a != 7 && (row, a) != (4, 20))
+                .map(move |a| (row, a))
+        }));
+        let (dense, _) = window(30, 5, &set);
+        assert_eq!(dense.encode(), [RUNS, 5, 6, 0, 7, 1, 22, 30, 20, 1, 9]);
+        let (scattered, _) = window(10, 4, &[(1, 1), (2, 9), (3, 4)]);
+        assert_eq!(scattered.encode(), [RAW, 4, 0, 66, 0]);
+        let full = vec![true; 10];
+        let mut holes = full.clone();
+        holes[3] = false;
+        assert_eq!(encode_rows(&[full.clone(), holes]), [2, 2, 0, 10, 3, 1, 6]);
+        let thirds = (0..10).map(|a| a % 3 == 0).collect();
+        assert_eq!(
+            encode_rows(&[thirds, full]),
+            [2, 0, 0, 1, 2, 1, 2, 1, 2, 1, 0, 10]
         );
     }
 

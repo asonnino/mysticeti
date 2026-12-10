@@ -242,6 +242,7 @@ impl Linearizer {
         let kpartial = self.kpartial.as_ref().expect("K-partial");
         let mut out = Vec::new();
         while let Some(leader) = self.waiting.front() {
+            // No later leader outputs a block more than D rounds below this one.
             let lowest = leader.round().saturating_sub(kpartial.output);
             let Some(available) = crate::kpartial::available(
                 block_reader,
@@ -258,7 +259,7 @@ impl Linearizer {
                 .into_iter()
                 .filter(|reference| self.committed.insert(*reference))
                 .collect();
-            blocks.sort_by_key(|r| (r.round, r.authority, r.digest));
+            blocks.sort();
             let blocks = blocks
                 .into_iter()
                 .map(|r| {
@@ -268,9 +269,7 @@ impl Linearizer {
                 })
                 .collect();
             out.push(CommittedSubDag::new(*leader.reference(), blocks));
-            // No later leader outputs a block more than D rounds below this one.
-            let floor = leader.round().saturating_sub(kpartial.output);
-            self.committed.retain(|r| r.round >= floor);
+            self.committed.retain(|r| r.round >= lowest);
         }
         out
     }

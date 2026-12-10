@@ -248,3 +248,12 @@ pub fn build_partial_split_chain(
     );
     (final_support, final_blames)
 }
+
+/// A test block at `(author, round)` of about `bytes` serialized bytes, made large by its
+/// references.
+pub fn sized_block(author: u64, round: RoundNumber, bytes: usize) -> Data<Block> {
+    let includes = (0..bytes as u64 / 48)
+        .map(|i| BlockReference::new_test(i % 50, round - 1))
+        .collect();
+    Data::new(Block::new_for_test(Authority::new(author), round, includes))
+}

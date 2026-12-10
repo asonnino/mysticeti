@@ -77,23 +77,7 @@ impl SimulationRunner {
         let rng = StdRng::seed_from_u64(self.config.rng_seed);
         let Self { config } = self;
         config
-            .latency
             .validate()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        if let Some(loss) = &config.loss {
-            loss.validate_for(config.committee_size)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        }
-        if let Some(tcp) = &config.tcp {
-            tcp.validate()
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        }
-        for link in config.uplink.iter().chain(&config.downlink) {
-            link.validate()
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        }
-        config
-            .validate_crashes()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         SimulatorExecutor::run(rng, async move {
             let mut state = SimulationState::setup(config).await;
@@ -298,7 +282,7 @@ impl SimulationState {
             .with_uplink(config.uplink.clone())
             .with_downlink(config.downlink.clone())
             .with_loss(config.loss.clone())
-            .with_tcp(config.tcp.clone());
+            .with_tcp(config.tcp.is_some());
 
         let committee_size = config.committee_size;
         Self {

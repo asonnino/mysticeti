@@ -11,7 +11,7 @@ use consensus::{committer::Committer, protocol::ConsensusProtocol};
 use dag::{
     authority::Authority,
     block::{Block, BlockReference, RoundNumber},
-    config::Design,
+    config::{DagParameters, Design},
     consensus::DagConsensus,
     context::TokioCtx,
     data::Data,
@@ -25,11 +25,22 @@ const KPARTIAL: Design = Design::Kpartial {
     output: None,
 };
 
+/// References to the blocks of `round` by all four authors, `a`'s own first.
+fn dense_on(a: u64, round: RoundNumber) -> Vec<BlockReference> {
+    std::iter::once(a)
+        .chain((0..4).filter(|&b| b != a))
+        .map(|b| BlockReference::new_test(b, round))
+        .collect()
+}
+
 #[test]
 fn core_admits_sparse_blocks_only_on_leaders() {
     let committee = committee(4);
     let (mut core, _) = open_core::<TokioCtx>(Authority::new(3), &committee, None);
-    core.set_design(KPARTIAL);
+    core.configure(&DagParameters {
+        design: KPARTIAL,
+        ..Default::default()
+    });
     // The same schedule as the core's.
     let protocol = ConsensusProtocol::default()
         .to_protocol(&committee)
@@ -41,13 +52,12 @@ fn core_admits_sparse_blocks_only_on_leaders() {
     )
     .0;
     let schedule = Committer::new(committee.clone(), storage.block_reader().clone(), protocol);
-    let leaders =
-        |round: RoundNumber| -> Vec<Authority> { schedule.get_leaders(round).unwrap().collect() };
     let r = |authority: u64, round| BlockReference::new_test(authority, round);
     // The default schedule at n = 4: two leaders a round.
     let ids = |round| {
-        leaders(round)
-            .iter()
+        schedule
+            .get_leaders(round)
+            .unwrap()
             .map(|a| a.as_u64())
             .collect::<Vec<_>>()
     };
@@ -55,11 +65,7 @@ fn core_admits_sparse_blocks_only_on_leaders() {
 
     // Round 1: dense blocks of every author, on the genesis blocks.
     let round_one: Vec<_> = (0..4)
-        .map(|a| {
-            let mut includes = vec![r(a, 0)];
-            includes.extend((0..4).filter(|&b| b != a).map(|b| r(b, 0)));
-            Data::new(Block::new_for_test(Authority::new(a), 1, includes))
-        })
+        .map(|a| Data::new(Block::new_for_test(Authority::new(a), 1, dense_on(a, 0))))
         .collect();
     assert_eq!(core.add_blocks(round_one).len(), 4);
 
@@ -76,14 +82,7 @@ fn core_admits_sparse_blocks_only_on_leaders() {
     assert!(core.add_blocks(vec![sparse(2, 1)]).is_empty());
     // Dense, with a claim for the block of 3 at round 1, which does not lead it: rejected.
     let dense = |claims| {
-        Data::new(
-            Block::new_for_test(
-                Authority::new(0),
-                2,
-                vec![r(0, 1), r(1, 1), r(2, 1), r(3, 1)],
-            )
-            .with_claims(claims),
-        )
+        Data::new(Block::new_for_test(Authority::new(0), 2, dense_on(0, 1)).with_claims(claims))
     };
     assert!(core.add_blocks(vec![dense(vec![r(3, 1)])]).is_empty());
     // Sparse by 0 on the leader 1: admitted.
@@ -91,19 +90,10 @@ fn core_admits_sparse_blocks_only_on_leaders() {
     // A dense block of 1 claiming the leader 2 waits for votes for it from a quorum; the
     // claimer's own and those of 2 and 3, dense at round 2, make three.
     let claiming = Data::new(
-        Block::new_for_test(
-            Authority::new(1),
-            2,
-            vec![r(1, 1), r(0, 1), r(2, 1), r(3, 1)],
-        )
-        .with_claims(vec![r(2, 1)]),
+        Block::new_for_test(Authority::new(1), 2, dense_on(1, 1)).with_claims(vec![r(2, 1)]),
     );
     assert!(core.add_blocks(vec![claiming]).is_empty());
-    let voter = |a: u64| {
-        let mut includes = vec![r(a, 1)];
-        includes.extend((0..4).filter(|&b| b != a).map(|b| r(b, 1)));
-        Data::new(Block::new_for_test(Authority::new(a), 2, includes))
-    };
+    let voter = |a: u64| Data::new(Block::new_for_test(Authority::new(a), 2, dense_on(a, 1)));
     assert_eq!(core.add_blocks(vec![voter(2), voter(3)]).len(), 3);
 }
 
@@ -112,7 +102,10 @@ fn the_builder_builds_sparse_on_the_leaders_and_claims_what_has_quorum_votes() {
     let committee = committee(4);
     // Authority 0 leads neither round 1 nor round 2 (leaders 1 and 2, then 2 and 3).
     let (mut core, _) = open_core::<TokioCtx>(Authority::new(0), &committee, None);
-    core.set_design(KPARTIAL);
+    core.configure(&DagParameters {
+        design: KPARTIAL,
+        ..Default::default()
+    });
     let r = |authority: u64, round| BlockReference::new_test(authority, round);
     let others = |round: RoundNumber, includes: &dyn Fn(u64) -> Vec<BlockReference>| {
         (1..4)
@@ -123,11 +116,7 @@ fn the_builder_builds_sparse_on_the_leaders_and_claims_what_has_quorum_votes() {
     let own_one = core.try_new_block().expect("a block on genesis");
     assert_eq!(own_one.round(), 1);
     assert_eq!(own_one.includes().len(), 4, "on genesis, dense");
-    core.add_blocks(others(1, &|a| {
-        let mut includes = vec![r(a, 0)];
-        includes.extend((0..4).filter(|&b| b != a).map(|b| r(b, 0)));
-        includes
-    }));
+    core.add_blocks(others(1, &|a| dense_on(a, 0)));
 
     // Holding the leaders of round 1, it builds sparse on them.
     let own_two = core.try_new_block().expect("a block of round 2");

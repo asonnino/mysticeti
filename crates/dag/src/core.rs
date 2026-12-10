@@ -22,7 +22,7 @@ use crate::{
     block::{Block, BlockReference, GENESIS_ROUND, RoundNumber, Shape, transaction::Transaction},
     block_store::{CommitData, OwnBlockData},
     committee::{Committee, Stake, StakeAggregator},
-    config::{BuildRule, Design},
+    config::{BuildRule, DagParameters, Design},
     consensus::{CommittedSubDag, DagConsensus, LeaderStatus},
     context::Ctx,
     crypto::{CryptoEngine, CryptoVerifier},
@@ -223,11 +223,18 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
     // also want to change genesis initialization above
     pub fn add_blocks(&mut self, mut blocks: Vec<Data<Block>>) -> Vec<Data<Block>> {
         let _timer = self.metrics.utilization_timer("Core::add_blocks");
-        blocks.retain(|block| match self.meets_schedule(block) {
-            Ok(()) => true,
-            Err(reason) => {
-                tracing::warn!("Rejected {}: {reason}", block.reference());
-                false
+        blocks.retain(|block| {
+            match self.kpartial_valid(
+                block.author(),
+                block.round(),
+                block.includes(),
+                block.claims(),
+            ) {
+                Ok(()) => true,
+                Err(reason) => {
+                    tracing::warn!("Rejected {}: {reason}", block.reference());
+                    false
+                }
             }
         });
         let processed = self.block_manager.add_blocks(blocks, &mut self.storage);
@@ -499,28 +506,15 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         for (slot, &round) in highest.iter_mut().zip(self.block_manager.highest_pending()) {
             *slot = (*slot).max(round);
         }
-        let validity = self.committee.total_stake() - self.quorum_threshold() + 1;
-        let mut ahead = StakeAggregator::new(validity);
-        let behind = self.committee.authorities().any(|authority| {
-            authority != self.authority
-                && highest[authority.index()] >= clock + 2
-                && ahead.add(authority, &self.committee)
-        });
+        let behind = self.others_hold(|authority| highest[authority.index()] >= clock + 2);
         let lowest_undecided = self.last_decided.map_or(0, |(round, _)| round) + 1;
         let mut unbacked: Vec<_> = self
             .block_manager
             .unbacked_claims()
             .into_iter()
             .map(|(claimed, claimers)| {
-                let mut holders: Vec<Authority> = Vec::new();
-                for claimer in claimers {
-                    if claimer != self.authority && !holders.contains(&claimer) {
-                        holders.push(claimer);
-                        if holders.len() == PULL_HOLDERS {
-                            break;
-                        }
-                    }
-                }
+                let mut holders = Vec::new();
+                add_holders(&mut holders, claimers, self.authority, PULL_HOLDERS);
                 (claimed, holders)
             })
             .collect();
@@ -594,41 +588,35 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
                 reader.all_blocks_exists_at_authority_round(leaders.into_iter(), leader_round)
             }
             BuildRule::Reactive => {
-                self.others_ahead(quorum_round)
-                    || (self.leaders_held_or_passed(&leaders, leader_round)
-                        && self.votes_held(leader_round, last_decided_round))
+                // f + 1 other authors hold blocks of the quorum round: the replica is behind.
+                self.others_hold(|authority| {
+                    reader.block_exists_at_authority_round(authority, quorum_round)
+                }) || (self.leaders_held_or_passed(&leaders, leader_round)
+                    && self.votes_held(leader_round, last_decided_round))
             }
         }
     }
 
-    /// Set when the replica builds before the round timeout.
-    pub fn set_build_rule(&mut self, build: BuildRule) {
-        self.build = build;
-    }
-
-    /// Set the shape of the DAG, and with it the admission rule.
-    pub fn set_design(&mut self, design: Design) {
-        self.design = design;
-        if let Design::Kpartial { depth, .. } = design {
+    /// Take from `parameters` the build rule, the design with its admission rule, and the depth
+    /// of the window bitmap the blocks built carry.
+    pub fn configure(&mut self, parameters: &DagParameters) {
+        self.build = parameters.build;
+        self.design = parameters.design;
+        if let Design::Kpartial { depth, .. } = self.design {
             let quorum = self.quorum_threshold();
             self.block_manager.set_kpartial(depth, quorum);
         }
-    }
-
-    /// Let the blocks built carry the bitmap of their window to depth `depth`.
-    pub fn set_bitmap_depth(&mut self, depth: Option<RoundNumber>) {
-        self.bitmap_depth = depth;
+        self.bitmap_depth = parameters
+            .sync
+            .pull
+            .as_ref()
+            .and_then(|pull| pull.bitmap_depth(self.design));
     }
 
     pub fn design(&self) -> Design {
         self.design
     }
 
-    /// The references of a block of `round` under the K-partial designs: the author's latest
-    /// block first, then blocks of other authors one round below, one each. Sparse (only the
-    /// leader blocks of that round) when the design allows it, the author does not lead `round`,
-    /// its latest block lies one round below, and it holds a leader block of every slot there;
-    /// dense (every author it holds there) otherwise.
     /// The encoded bitmap of the window of a block of `round` with references `includes`: the
     /// blocks held that the references reach down to round `round - depth - 1`.
     fn window_bitmap(
@@ -648,36 +636,28 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         crate::window::Window::of(round, self.committee.len(), rows, &reached).encode()
     }
 
+    /// The references of a block of `round` under the K-partial designs: the author's latest
+    /// block first, then one block of each other author one round below, only leader blocks when
+    /// the block may be sparse.
     fn kpartial_includes(&self, round: RoundNumber) -> Vec<BlockReference> {
         let below = round - 1;
         let own = *self.last_own_block.block.reference();
         let reader = self.storage.block_reader();
         // One block per other author one round below: of twins, the least, so that the choice
         // does not depend on the order the store returns them in.
-        let mut held: Vec<BlockReference> = reader
+        let mut others: Vec<BlockReference> = reader
             .get_blocks_by_round(below)
             .iter()
             .map(|block| *block.reference())
+            .filter(|reference| reference.authority != self.authority)
             .collect();
-        held.sort();
-        let mut others: Vec<BlockReference> = Vec::new();
-        for reference in held {
-            if reference.authority != self.authority
-                && !others.iter().any(|o| o.authority == reference.authority)
-            {
-                others.push(reference);
-            }
-        }
-        others.sort_by_key(|reference| reference.authority);
+        others.sort();
+        others.dedup_by_key(|reference| reference.authority);
         let leaders: Vec<Authority> = self
             .committer
             .get_leaders(below)
             .map(|leaders| leaders.collect())
             .unwrap_or_default();
-        let leads_round = self
-            .committer
-            .get_leaders(round)
-            .is_some_and(|mut leaders| leaders.any(|leader| leader == self.authority));
         let holds_leaders = !leaders.is_empty()
             && leaders.iter().all(|&leader| {
                 leader == self.authority || others.iter().any(|o| o.authority == leader)
@@ -685,7 +665,7 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         let sparse = matches!(self.design, Design::Kpartial { sparse: true, .. })
             && below > GENESIS_ROUND
             && own.round == below
-            && !leads_round
+            && !self.leads(self.authority, round)
             && holds_leaders
             && leaders.iter().any(|&leader| leader != self.authority);
         if sparse {
@@ -715,38 +695,25 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
                 .map(|block| *block.reference())
                 .collect();
             candidates.sort();
-            for reference in candidates {
-                let mut votes = StakeAggregator::new(self.quorum_threshold());
-                if voters.iter().any(|voter| {
-                    voter.includes().contains(&reference)
-                        && votes.add(voter.author(), &self.committee)
-                }) {
-                    claims.push(reference);
-                    break;
-                }
+            if let Some(reference) = candidates.into_iter().find(|reference| {
+                has_quorum_votes(&voters, reference, self.quorum_threshold(), &self.committee)
+            }) {
+                claims.push(reference);
             }
         }
         claims
     }
 
-    /// Whether `block` meets the rules of `SValid` that read the leader schedule, which
-    /// [`Block::verify`] cannot: under the K-partial designs, a sparse block's references to
-    /// other authors are leader blocks, a leader's block is dense, and every claim names a leader
-    /// block.
-    fn meets_schedule(&self, block: &Block) -> Result<(), String> {
-        if self.design.is_stock() {
-            return Ok(());
-        }
-        self.kpartial_valid(
-            block.author(),
-            block.round(),
-            block.includes(),
-            block.claims(),
-        )
+    /// Whether `authority` leads a slot of `round`.
+    fn leads(&self, authority: Authority, round: RoundNumber) -> bool {
+        self.committer
+            .get_leaders(round)
+            .is_some_and(|mut leaders| leaders.any(|leader| leader == authority))
     }
 
     /// Whether a block of `round` by `author` with these references and claims meets `SValid`
-    /// under the K-partial designs, the rules that read the leader schedule included.
+    /// under the K-partial designs, the rules that read the leader schedule included; always
+    /// under the stock design.
     fn kpartial_valid(
         &self,
         author: Authority,
@@ -754,11 +721,9 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         includes: &[BlockReference],
         claims: &[BlockReference],
     ) -> Result<(), String> {
-        let leads = |authority: Authority, round: RoundNumber| {
-            self.committer
-                .get_leaders(round)
-                .is_some_and(|mut leaders| leaders.any(|leader| leader == authority))
-        };
+        if self.design.is_stock() {
+            return Ok(());
+        }
         let shape = Shape::of(
             author,
             round,
@@ -769,35 +734,31 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         )
         .map_err(|e| e.to_string())?;
         if shape == Shape::Sparse {
-            if leads(author, round) {
+            if self.leads(author, round) {
                 return Err("a sparse block by a leader of its round".to_string());
             }
             if let Some(other) = includes[1..]
                 .iter()
-                .find(|include| !leads(include.authority, include.round))
+                .find(|include| !self.leads(include.authority, include.round))
             {
                 return Err(format!("a sparse block on {other}, which does not lead"));
             }
         }
         if let Some(claim) = claims
             .iter()
-            .find(|claim| !leads(claim.authority, claim.round))
+            .find(|claim| !self.leads(claim.authority, claim.round))
         {
             return Err(format!("a claim for {claim}, which does not lead"));
         }
         Ok(())
     }
 
-    /// Whether f + 1 other authors (by stake) hold blocks of `round`: the replica is behind.
-    fn others_ahead(&self, round: RoundNumber) -> bool {
-        let validity = self.committee.total_stake() - self.quorum_threshold() + 1;
-        let mut ahead = StakeAggregator::new(validity);
+    /// Whether other authors of f + 1 stake (the validity threshold) satisfy `holds`.
+    fn others_hold(&self, mut holds: impl FnMut(Authority) -> bool) -> bool {
+        let validity = self.committee.validity_threshold(self.quorum_threshold());
+        let mut stake = StakeAggregator::new(validity);
         self.committee.authorities().any(|authority| {
-            authority != self.authority
-                && self
-                    .block_reader()
-                    .block_exists_at_authority_round(authority, round)
-                && ahead.add(authority, &self.committee)
+            authority != self.authority && holds(authority) && stake.add(authority, &self.committee)
         })
     }
 
@@ -837,10 +798,7 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         }
         let voters = reader.get_blocks_by_round(leader_round);
         held.iter().all(|leader| {
-            let mut votes = StakeAggregator::new(self.quorum_threshold());
-            voters.iter().any(|voter| {
-                voter.includes().contains(leader) && votes.add(voter.author(), &self.committee)
-            })
+            has_quorum_votes(&voters, leader, self.quorum_threshold(), &self.committee)
         })
     }
 
@@ -954,5 +912,36 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
 
     pub fn committee(&self) -> &Arc<Committee> {
         &self.committee
+    }
+}
+
+/// Whether the blocks of `voters` that reference `voted` come from authors of `quorum` stake.
+fn has_quorum_votes<'a>(
+    voters: impl IntoIterator<Item = &'a Data<Block>>,
+    voted: &BlockReference,
+    quorum: Stake,
+    committee: &Committee,
+) -> bool {
+    let mut votes = StakeAggregator::new(quorum);
+    voters
+        .into_iter()
+        .any(|voter| voter.includes().contains(voted) && votes.add(voter.author(), committee))
+}
+
+/// Append to `holders` the authors of `authors` not yet in it, none of them `own`, until it
+/// holds `limit`.
+fn add_holders(
+    holders: &mut Vec<Authority>,
+    authors: impl IntoIterator<Item = Authority>,
+    own: Authority,
+    limit: usize,
+) {
+    for author in authors {
+        if holders.len() >= limit {
+            return;
+        }
+        if author != own && !holders.contains(&author) {
+            holders.push(author);
+        }
     }
 }

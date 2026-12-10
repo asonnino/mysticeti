@@ -11,7 +11,7 @@ use consensus::committer::Committer;
 use dag::{
     authority::Authority,
     block::transaction::Transaction,
-    consensus::CommittedSubDag,
+    consensus::{CommittedSubDag, Linearizer},
     context::Ctx,
     core::{
         Core,
@@ -112,17 +112,20 @@ impl Replica {
 
         // DAG and consensus machinery.
         let (block_handler, transaction_sender) = RealBlockHandler::<C>::new(metrics.clone());
-        let mut commit_handler =
-            CommitHandler::new(block_handler.transaction_time.clone(), metrics.clone());
+        let mut linearizer = Linearizer::new();
         if let dag::config::Design::Kpartial { depth, output, .. } = parameters.dag.design {
-            let validity = committee.total_stake() - protocol.quorum_threshold + 1;
-            commit_handler.set_kpartial(
+            linearizer.set_kpartial(
                 depth,
                 output.unwrap_or(depth),
-                validity,
+                committee.validity_threshold(protocol.quorum_threshold),
                 committee.clone(),
             );
         }
+        let commit_handler = CommitHandler::new(
+            block_handler.transaction_time.clone(),
+            metrics.clone(),
+            linearizer,
+        );
 
         let round_timeout = parameters
             .dag
@@ -146,16 +149,7 @@ impl Replica {
             committer,
             crypto,
         );
-        core.set_build_rule(parameters.dag.build);
-        core.set_design(parameters.dag.design);
-        core.set_bitmap_depth(
-            parameters
-                .dag
-                .sync
-                .pull
-                .as_ref()
-                .and_then(|pull| pull.bitmap_depth(parameters.dag.design)),
-        );
+        core.configure(&parameters.dag);
         let network_synchronizer = NetworkSyncer::start(
             network,
             core,

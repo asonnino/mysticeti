@@ -85,8 +85,8 @@ pub struct SimulationConfig {
     /// unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uplink: Option<UplinkConfig>,
-    /// Every node's downlink: messages arrive at once when unset. With loss, a message that
-    /// finds its buffer full is dropped.
+    /// Every node's downlink, with the fields of an uplink: messages arrive at once when unset.
+    /// A message that finds its buffer full is dropped with `loss` and delayed without.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downlink: Option<UplinkConfig>,
     /// Packet loss on every link, which then carries datagrams; links are FIFO and lossless
@@ -131,25 +131,22 @@ impl SimulationConfig {
     pub fn duration(&self) -> Duration {
         Duration::from_secs(self.duration_secs)
     }
-}
 
-impl ImportExport for SimulationConfig {}
+    /// Check the latency, loss, uplink, downlink and crashes of the run.
+    pub fn validate(&self) -> Result<(), String> {
+        self.latency.validate().map_err(|error| error.to_string())?;
+        if let Some(loss) = &self.loss {
+            loss.validate_for(self.committee_size)?;
+        }
+        for link in self.uplink.iter().chain(&self.downlink) {
+            link.validate()?;
+        }
+        self.validate_crashes()
+    }
 
-/// A node that stops at `at_secs`, dropping its connections, and restarts from its WAL
-/// `restart_after_secs` later, reconnecting to the peers the topology links it to; without a
-/// restart it stays down to the end of the run.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct Crash {
-    pub node: usize,
-    pub at_secs: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restart_after_secs: Option<f64>,
-}
-
-impl SimulationConfig {
     /// Check that every crash names a node of the committee, happens within the run, restarts
     /// before its end, and that the crashes of one node do not overlap.
-    pub fn validate_crashes(&self) -> Result<(), String> {
+    fn validate_crashes(&self) -> Result<(), String> {
         let duration = self.duration().as_secs_f64();
         let mut by_node: Vec<Vec<(f64, f64)>> = vec![Vec::new(); self.committee_size];
         for crash in &self.crashes {
@@ -189,6 +186,19 @@ impl SimulationConfig {
         }
         Ok(())
     }
+}
+
+impl ImportExport for SimulationConfig {}
+
+/// A node that stops at `at_secs`, dropping its connections, and restarts from its WAL
+/// `restart_after_secs` later, reconnecting to the peers the topology links it to; without a
+/// restart it stays down to the end of the run.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Crash {
+    pub node: usize,
+    pub at_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_after_secs: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

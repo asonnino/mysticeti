@@ -188,10 +188,6 @@ impl Reassembly {
             .retain(|reference, _| reference.round >= round);
     }
 
-    pub fn len(&self) -> usize {
-        self.partials.len()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.partials.is_empty()
     }
@@ -200,13 +196,10 @@ impl Reassembly {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::sized_block;
 
-    /// A test block of about `bytes` serialized bytes, made large by its references.
     fn block(bytes: usize) -> Data<Block> {
-        let includes = (0..bytes as u64 / 48)
-            .map(|i| BlockReference::new_test(i % 50, 2))
-            .collect();
-        Data::new(Block::new_for_test(Authority::new(1), 3, includes))
+        sized_block(1, 3, bytes)
     }
 
     #[test]

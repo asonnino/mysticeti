@@ -1,13 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The available sub-DAG of the K-partial designs (`lean-dag`, `docs/kpartial-sparse.md` §3
-//! and §5): read on the blocks a node holds (`AnchoredIn`, `AvailIn`), with whether it is
-//! fetched down to a round (`FetchedIn`). The commit rule links certificates in it; a committed
-//! leader outputs it to `D` rounds below (`OutIn`).
-//!
-//! Every reference lies at least one round below the block, so the window to depth `d` below `y`
-//! (`window`) is the set of blocks reachable from `y` at round `y.round − d` or above.
+//! The available sub-DAG of the K-partial designs, read on the blocks a node holds (`AvailIn`),
+//! with whether it is fetched down to a round (`FetchedIn`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -21,6 +16,7 @@ use crate::{
 
 /// The blocks a node holds in the rounds a decision reads, and the blocks they reference there
 /// that it does not hold, numbered, with the references between them.
+#[derive(Default)]
 struct Graph {
     reference: Vec<BlockReference>,
     round: Vec<i64>,
@@ -30,9 +26,8 @@ struct Graph {
     refs: Vec<Vec<u32>>,
     /// Whether the block references a block below the lowest round read.
     below: Vec<bool>,
-    /// Generation stamps of the last search, and the steps it took to each block.
+    /// Generation stamps of the last search.
     seen: Vec<u32>,
-    steps: Vec<u32>,
     generation: u32,
 }
 
@@ -43,16 +38,7 @@ impl Graph {
         highest: u64,
     ) -> (Self, HashMap<BlockReference, u32>) {
         let mut index: HashMap<BlockReference, u32> = HashMap::new();
-        let mut graph = Graph {
-            reference: Vec::new(),
-            round: Vec::new(),
-            held: Vec::new(),
-            refs: Vec::new(),
-            below: Vec::new(),
-            seen: Vec::new(),
-            steps: Vec::new(),
-            generation: 0,
-        };
+        let mut graph = Graph::default();
         let mut blocks = Vec::new();
         for round in lowest..=highest {
             blocks.extend(block_reader.get_blocks_by_round(round));
@@ -91,7 +77,6 @@ impl Graph {
         self.refs.push(Vec::new());
         self.below.push(false);
         self.seen.push(0);
-        self.steps.push(0);
         at
     }
 
@@ -113,7 +98,6 @@ impl Graph {
                 let to = self.refs[block as usize][i];
                 if self.round[to as usize] >= lo && self.seen[to as usize] != generation {
                     self.seen[to as usize] = generation;
-                    self.steps[to as usize] = step + 1;
                     out.push((to, step + 1));
                 }
             }
@@ -155,15 +139,6 @@ fn held_depths(graph: &Graph, lowest: i64) -> Vec<Option<i64>> {
 
 /// The available sub-DAG below `anchor` read on the blocks held (`AvailIn`), at and above
 /// round `rho`, if it is fetched down to `rho` (`FetchedIn`); `None` otherwise.
-///
-/// Anchor points: the anchor, bringing its window to depth `depth`; and a block `x` that
-/// blocks of the sub-DAG from `validity` distinct authors each reach within the window to
-/// depth `i ≤ depth` of a reference `m` one round below them, the interior of that window
-/// lying in the window an anchor point brings; `x` brings its window to depth `depth − i`.
-/// Only blocks above `rho` reach anchor points that matter: an anchor point lies below the
-/// blocks that reach it and brings a window below it. An interior lies in the window of an
-/// anchor point when it lies, held, at or above the lowest floor of a window that holds
-/// `m`: the interior is reachable from `m`, and so from that anchor point.
 pub fn available(
     block_reader: &BlockReader,
     committee: &Committee,
@@ -172,10 +147,8 @@ pub fn available(
     depth: u64,
     validity: Stake,
 ) -> Option<HashSet<BlockReference>> {
-    // A window that reaches genesis is the whole causal history, and every anchor point lies
-    // in it, so the sub-DAG is the history below the anchor. K-partial admission at such a depth
-    // admits a block only after its references (`BlockManager`), so an admitted anchor's
-    // history is held: fetched, at every round.
+    // A window that reaches genesis is the whole causal history, which admission at such a
+    // depth holds: the sub-DAG is the history below the anchor.
     if depth >= anchor.round() {
         let mut seen = HashSet::from([*anchor.reference()]);
         let mut queue = VecDeque::from([anchor.clone()]);
@@ -190,10 +163,8 @@ pub fn available(
     }
     let k = depth as i64;
     let rho = rho as i64;
-    // Every anchor point is reachable from the anchor and lies, with the window it brings, at
-    // or above `rho − K`; so when `rho` is within K rounds of the anchor and the anchor's window
-    // down to `rho − K` is held, every anchor point's window is held (fetched), and the sub-DAG
-    // at and above `rho` is what the anchor reaches there, its window to depth K included.
+    // When `rho` is within K rounds of the anchor and its window down to `rho − K` is held, every
+    // anchor point's window is held, and the sub-DAG is what the anchor reaches at `rho` or above.
     let span = anchor.round() as i64 - rho;
     if span <= k {
         let lowest = (rho - k).max(0);
@@ -283,18 +254,13 @@ pub fn available(
                 lo => (lo, (mr - lo + 1).min(k)),
             };
             let bottom = (mr - deepest).max(lowest);
-            let steps = match reaches.get(&(m, bottom)) {
-                Some(steps) => steps.clone(),
-                None => {
-                    let steps = graph.reach(m, bottom);
-                    reaches.insert((m, bottom), steps.clone());
-                    steps
-                }
-            };
+            let steps = reaches
+                .entry((m, bottom))
+                .or_insert_with(|| graph.reach(m, bottom));
             // The deepest interior within the window: below a block not held, or one below the
             // floor, that the interior holds.
             let mut i_max = deepest;
-            for &(b, step) in &steps {
+            for &(b, step) in steps.iter() {
                 let b = b as usize;
                 let bad = !graph.held[b] || graph.round[b] < lo_m;
                 if bad {
@@ -302,7 +268,7 @@ pub fn available(
                     i_max = i_max.min(enters - 1);
                 }
             }
-            for &(x, _) in &steps {
+            for &(x, _) in steps.iter() {
                 let least = mr - graph.round[x as usize];
                 if least <= i_max {
                     if reached[x as usize].is_empty() {

@@ -121,11 +121,9 @@ impl Loss {
         }
     }
 
-    /// A push of `reference` from its author arrived, `received` of its `count` fragments;
-    /// `previous` is the author's previous block, when the push is whole. A push lost whole shows
-    /// no fragment: when none of an author's previous block has arrived by its next push, that
-    /// block counts as one fragment lost, since a block of several packets is almost never lost
-    /// whole.
+    /// A push of `reference` from its author arrived, `received` of its `count` fragments, with
+    /// the author's `previous` block when whole; an author's previous block none of which has
+    /// arrived by its next push counts as one fragment lost.
     pub fn pushed(
         &mut self,
         now: Duration,
@@ -200,10 +198,6 @@ impl Loss {
         self.quorum_round = round;
     }
 
-    pub fn margin(&self) -> f64 {
-        self.margin
-    }
-
     /// The peers other than `me` a push arrived from within `live_ms` of `now`, as an estimate
     /// of how many replicas send symbols to each receiver; `fallback` when there are none.
     pub fn live(&self, now: Duration, me: Authority, fallback: usize) -> usize {
@@ -220,11 +214,9 @@ impl Loss {
     }
 }
 
-/// The symbols a sender sends a receiver, of a batch over `fragments` fragments: its share,
-/// as one of `live` senders, of the `(q999(loss · fragments) + margin) / (1 − loss)` the
-/// receiver needs. The fraction left over is sent by the senders whose `position` relative to
-/// the receiver (0 to `positions - 1`) falls in a share of the positions that rotates with
-/// `offset`, so that the receiver gets the total, on average when some positions are not live.
+/// The symbols a sender at `position` sends a receiver of a batch over `fragments` fragments:
+/// one `live`-th of the `(q999(loss · fragments) + margin) / (1 − loss)` it needs, the fraction
+/// left over sent by the positions in a share that rotates with `offset`.
 pub fn share(
     loss: f64,
     margin: f64,
@@ -337,10 +329,10 @@ mod tests {
         let mut loss = Loss::new(4, params, 3.0);
         loss.miss();
         loss.quorum(1);
-        assert_eq!(loss.margin(), 6.0);
+        assert_eq!(loss.margin, 6.0);
         loss.quorum(1);
-        assert_eq!(loss.margin(), 6.0);
+        assert_eq!(loss.margin, 6.0);
         loss.quorum(2);
-        assert!((loss.margin() - 5.95).abs() < 1e-9);
+        assert!((loss.margin - 5.95).abs() < 1e-9);
     }
 }

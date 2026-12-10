@@ -53,8 +53,8 @@ pub enum Shape {
 }
 
 impl Shape {
-    /// The shape under the K-partial designs of a block of `round` by `author` with these
-    /// references and claims; see [`Block::kpartial_shape`].
+    /// The shape of a block of `round` by `author` with these references and claims, or why it
+    /// has none (dense or sparse references one round below, claims below, one per slot).
     pub fn of(
         author: Authority,
         round: RoundNumber,
@@ -303,30 +303,18 @@ impl Block {
                 );
             }
             Design::Kpartial { .. } => {
-                self.kpartial_shape(committee, quorum_threshold)?;
+                Shape::of(
+                    self.author(),
+                    round,
+                    &self.includes,
+                    &self.claims,
+                    committee,
+                    quorum_threshold,
+                )?;
             }
         }
 
         Ok(())
-    }
-
-    /// The shape of the block under the K-partial designs, or why it has none: the author's
-    /// latest block first; references to other authors one round below, at most one each; and
-    /// either a quorum one round below (dense) or the author's own block one round below and at
-    /// least one other (sparse). Claims lie below the block, at most one per slot.
-    pub fn kpartial_shape(
-        &self,
-        committee: &Committee,
-        quorum_threshold: Stake,
-    ) -> eyre::Result<Shape> {
-        Shape::of(
-            self.author(),
-            self.round(),
-            &self.includes,
-            &self.claims,
-            committee,
-            quorum_threshold,
-        )
     }
 
     /// The block's unique reference `(authority, round, digest)`.
@@ -511,48 +499,33 @@ pub(crate) mod test {
         let crypto = CryptoEngine::enabled(crate::crypto::Signer::dummy());
         let includes: Vec<_> = (0..3).map(|a| BlockReference::new_test(a, 0)).collect();
         let claims = vec![BlockReference::new_test(1, 0)];
-        let block = |claims| {
+        let block = |includes, claims, window| {
             Block::new(
                 Authority::new(0),
                 1,
-                includes.clone(),
+                includes,
                 claims,
-                vec![],
+                window,
                 vec![],
                 0,
                 &crypto,
             )
         };
-        let claiming = block(claims.clone());
+        let claiming = block(includes.clone(), claims.clone(), vec![]);
         claiming
             .verify(&committee, 3, &crypto.verifier(), KPARTIAL)
             .expect("a signed block with claims verifies");
         assert_eq!(claiming.claims(), claims.as_slice());
         // The same block without its claims is another block.
-        assert_ne!(block(vec![]).digest(), claiming.digest());
-        // Claims moved into the references are not the same block either.
-        let moved = Block::new(
-            Authority::new(0),
-            1,
-            [includes.clone(), claims.clone()].concat(),
-            vec![],
-            vec![],
-            vec![],
-            0,
-            &crypto,
+        assert_ne!(
+            block(includes.clone(), vec![], vec![]).digest(),
+            claiming.digest()
         );
+        // Claims moved into the references are not the same block either.
+        let moved = block([includes.clone(), claims.clone()].concat(), vec![], vec![]);
         assert_ne!(moved.digest(), claiming.digest());
         // A window bitmap is part of the block too.
-        let with_window = Block::new(
-            Authority::new(0),
-            1,
-            includes.clone(),
-            claims.clone(),
-            vec![1, 1, 0],
-            vec![],
-            0,
-            &crypto,
-        );
+        let with_window = block(includes.clone(), claims.clone(), vec![1, 1, 0]);
         assert_ne!(with_window.digest(), claiming.digest());
         with_window
             .verify(&committee, 3, &crypto.verifier(), KPARTIAL)
@@ -572,7 +545,7 @@ pub(crate) mod test {
         let committee = Committee::new_test(vec![1; 4]);
         let r = BlockReference::new_test;
         let shape = |includes: Vec<BlockReference>| {
-            Block::new_for_test(Authority::new(0), 5, includes).kpartial_shape(&committee, 3)
+            Shape::of(Authority::new(0), 5, &includes, &[], &committee, 3)
         };
         // Its own block and two others one round below: a quorum, dense.
         assert_eq!(
@@ -599,10 +572,15 @@ pub(crate) mod test {
         assert!(shape(vec![r(0, 4), twin, other]).is_err());
         assert!(shape(vec![r(0, 4), r(1, 4), r(0, 3)]).is_err());
         // Claims lie below, one per slot.
-        let claiming = |claims| {
-            Block::new_for_test(Authority::new(0), 5, vec![r(0, 4), r(1, 4), r(2, 4)])
-                .with_claims(claims)
-                .kpartial_shape(&committee, 3)
+        let claiming = |claims: Vec<BlockReference>| {
+            Shape::of(
+                Authority::new(0),
+                5,
+                &[r(0, 4), r(1, 4), r(2, 4)],
+                &claims,
+                &committee,
+                3,
+            )
         };
         assert!(claiming(vec![r(1, 3)]).is_ok());
         assert!(claiming(vec![r(1, 5)]).is_err());

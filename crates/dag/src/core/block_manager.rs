@@ -6,7 +6,9 @@ use std::{
     sync::Arc,
 };
 
+use super::{add_holders, has_quorum_votes};
 use crate::{
+    authority::Authority,
     block::{Block, BlockReference, GENESIS_ROUND, RoundNumber},
     committee::{Committee, Stake, StakeAggregator},
     data::Data,
@@ -34,19 +36,10 @@ pub struct BlockManager {
     kpartial: Option<Kpartial>,
 }
 
-/// K-partial admission (`WaitsFor`): a held block is admitted once its claims are backed
-/// (each claimed leader block has votes from a quorum one round above it among the blocks
-/// held), a quorum of the round below it is held, and the window to depth `depth` of each of
-/// its references is held, every block there with its claims backed. While `depth` reaches
-/// genesis below a block, its references must also be admitted, so that the committer, which
-/// still walks whole histories, finds them.
-///
-/// A block's references to other authors lie one round below and its own reference lower, so
-/// its window to depth `depth` is every block reachable from it within `depth` rounds. Each held
-/// block not yet admitted carries the depth to which its window is held: the least, over its
-/// references, of the rounds down to the reference plus the reference's own depth when the
-/// reference is held with its claims backed, or the rounds down to it less one otherwise; capped
-/// at `depth`, genesis counting as held to `depth`. An admitted block is held to `depth`.
+/// K-partial admission (`WaitsFor`): a held block is admitted once its claims are backed, a
+/// quorum of the round below it is held, and the windows to depth `depth` of its references are
+/// held with their claims backed.
+#[derive(Default)]
 struct Kpartial {
     depth: u64,
     quorum: Stake,
@@ -80,10 +73,7 @@ impl BlockManager {
         self.kpartial = Some(Kpartial {
             depth,
             quorum,
-            held_to: HashMap::new(),
-            dependents: HashMap::new(),
-            claimers: HashMap::new(),
-            by_round: BTreeMap::new(),
+            ..Default::default()
         });
     }
 
@@ -204,22 +194,21 @@ impl BlockManager {
 
     /// Whether the blocks held one round above `claimed` that reference it come from a quorum.
     fn votes_held(&self, claimed: &BlockReference) -> bool {
-        let quorum = self.kpartial.as_ref().expect("K-partial").quorum;
-        let mut votes = StakeAggregator::new(quorum);
+        let kpartial = self.kpartial.as_ref().expect("K-partial");
         let above = claimed.round + 1;
         let admitted = self.block_reader.get_blocks_by_round(above);
-        let waiting = self.kpartial.as_ref().and_then(|k| k.by_round.get(&above));
-        admitted
-            .iter()
-            .chain(
-                waiting
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|r| self.blocks_pending.get(r)),
-            )
-            .any(|voter| {
-                voter.includes().contains(claimed) && votes.add(voter.author(), &self.committee)
-            })
+        let waiting = kpartial
+            .by_round
+            .get(&above)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| self.blocks_pending.get(r));
+        has_quorum_votes(
+            admitted.iter().chain(waiting),
+            claimed,
+            kpartial.quorum,
+            &self.committee,
+        )
     }
 
     /// Whether blocks of a quorum of authors are held at `round`.
@@ -370,21 +359,17 @@ impl BlockManager {
                     }
                 }
             }
-            // Admitted, it is held to the full depth: its dependents may follow.
-            if let Some(dependents) = kpartial.dependents.get(&reference) {
-                candidates.extend(dependents.iter().map(|r| (r.round, *r)));
-            }
+            // Admitted, it is held to the full depth: its dependents may follow, and their depths
+            // can only rise: recompute them, and theirs.
+            let mut rise: VecDeque<BlockReference> = kpartial
+                .dependents
+                .get(&reference)
+                .cloned()
+                .unwrap_or_default()
+                .into();
+            candidates.extend(rise.iter().map(|r| (r.round, *r)));
             let position = storage.insert_block(block.clone());
             admitted.push((position, block));
-            // Its dependents' depths can only rise: recompute them, and theirs.
-            let mut rise: VecDeque<BlockReference> = self
-                .kpartial
-                .as_ref()
-                .and_then(|k| k.dependents.get(&reference))
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect();
             while let Some(dependent) = rise.pop_front() {
                 let Some(block) = self.blocks_pending.get(&dependent).cloned() else {
                     continue;
@@ -450,7 +435,7 @@ impl BlockManager {
 
     /// Under K-partial admission, each claimed block whose votes from a quorum are not held,
     /// with the authors of the held blocks that claim it.
-    pub fn unbacked_claims(&self) -> Vec<(BlockReference, Vec<crate::authority::Authority>)> {
+    pub fn unbacked_claims(&self) -> Vec<(BlockReference, Vec<Authority>)> {
         let Some(kpartial) = &self.kpartial else {
             return Vec::new();
         };
@@ -477,29 +462,28 @@ impl BlockManager {
             .flatten()
     }
 
-    /// Authors that hold `reference`, nearest first, at most `limit` and none of them `own`: the
-    /// authors of the blocks waiting for it, then, under K-partial admission, those of the held
-    /// blocks waiting on those, up to `depth` levels. A block holds its references' windows when
-    /// its author builds it, so each of them held the missing block. In a sparse DAG a block may
-    /// be referenced by its author's next block alone, whose author may have crashed.
+    /// Authors that held `reference` when they built on it, nearest first, at most `limit` and
+    /// none of them `own`: the authors of the blocks waiting for it, then, under K-partial
+    /// admission, of the held blocks waiting on those, up to `depth` levels.
     pub fn holders_of(
         &self,
         reference: &BlockReference,
-        own: crate::authority::Authority,
+        own: Authority,
         limit: usize,
-    ) -> Vec<crate::authority::Authority> {
+    ) -> Vec<Authority> {
         let mut holders = Vec::new();
         let mut level: Vec<BlockReference> = self.waiting_on(reference).rev().copied().collect();
         let mut seen: HashSet<BlockReference> = level.iter().copied().collect();
         let depth = self.kpartial.as_ref().map_or(1, |k| k.depth.max(1));
         for _ in 0..depth {
-            for waiter in &level {
-                if waiter.authority != own && !holders.contains(&waiter.authority) {
-                    holders.push(waiter.authority);
-                    if holders.len() == limit {
-                        return holders;
-                    }
-                }
+            add_holders(
+                &mut holders,
+                level.iter().map(|waiter| waiter.authority),
+                own,
+                limit,
+            );
+            if holders.len() == limit {
+                return holders;
             }
             let Some(kpartial) = &self.kpartial else {
                 break;
@@ -526,21 +510,13 @@ impl BlockManager {
         &self.highest_pending
     }
 
-    /// The gaps in the windows of the held blocks not yet admitted, by their window bitmaps:
-    /// for each such block (a root), the most recent first and at most `roots` of them, the slots
-    /// of its window at which the replica holds no block and knows no reference, each slot once,
-    /// with the root's holders: its author, then the authors of the held blocks that reference
-    /// it, at most `limit`, none of them `own`.
-    pub fn window_gaps(
-        &self,
-        roots: usize,
-        own: crate::authority::Authority,
-        limit: usize,
-    ) -> Vec<WindowGap> {
+    /// The gaps in the windows of the held blocks not yet admitted, the most recent first and at
+    /// most `roots` of them: the slots at which the replica holds no block and knows no reference.
+    pub fn window_gaps(&self, roots: usize, own: Authority, limit: usize) -> Vec<WindowGap> {
         let n = self.committee.len();
         let mut pending: Vec<&Data<Block>> = self.blocks_pending.values().collect();
         pending.sort_by_key(|block| std::cmp::Reverse(*block.reference()));
-        let mut held: HashSet<(crate::authority::Authority, RoundNumber)> = self
+        let mut held: HashSet<(Authority, RoundNumber)> = self
             .blocks_pending
             .keys()
             .map(|reference| (reference.authority, reference.round))
@@ -552,7 +528,7 @@ impl BlockManager {
                 .map(|reference| (reference.authority, reference.round)),
         );
         let mut gaps = Vec::new();
-        for block in pending.into_iter().filter(|b| !b.window_bytes().is_empty()) {
+        for block in pending {
             if gaps.len() == roots {
                 break;
             }
@@ -564,10 +540,9 @@ impl BlockManager {
                 if slot.1 == GENESIS_ROUND || held.contains(&slot) {
                     continue;
                 }
-                if !self
+                if self
                     .block_reader
-                    .get_blocks_at_authority_round(slot.0, slot.1)
-                    .is_empty()
+                    .block_exists_at_authority_round(slot.0, slot.1)
                 {
                     continue;
                 }
@@ -578,10 +553,7 @@ impl BlockManager {
                 continue;
             }
             let root = *block.reference();
-            let mut holders = Vec::new();
-            if root.authority != own {
-                holders.push(root.authority);
-            }
+            // Its author, then the authors of the held blocks that reference it.
             let dependents = self
                 .kpartial
                 .as_ref()
@@ -589,14 +561,15 @@ impl BlockManager {
                 .into_iter()
                 .flatten()
                 .chain(self.waiting_on(&root));
-            for dependent in dependents {
-                if holders.len() == limit {
-                    break;
-                }
-                if dependent.authority != own && !holders.contains(&dependent.authority) {
-                    holders.push(dependent.authority);
-                }
-            }
+            let mut holders = Vec::new();
+            add_holders(
+                &mut holders,
+                std::iter::once(&root)
+                    .chain(dependents)
+                    .map(|block| block.authority),
+                own,
+                limit,
+            );
             gaps.push(WindowGap {
                 root,
                 slots,
@@ -613,9 +586,9 @@ pub struct WindowGap {
     /// The held block whose window bitmap names the slots.
     pub root: BlockReference,
     /// The slots, `(author, round)`.
-    pub slots: Vec<(crate::authority::Authority, RoundNumber)>,
+    pub slots: Vec<(Authority, RoundNumber)>,
     /// Authors that hold the root's window, its author first.
-    pub holders: Vec<crate::authority::Authority>,
+    pub holders: Vec<Authority>,
 }
 
 #[cfg(test)]
@@ -664,11 +637,7 @@ mod tests {
                 .filter(|&a| a != author)
                 .map(|a| BlockReference::new_test(a, round - 1)),
         );
-        Data::new(Block::new_for_test(
-            crate::authority::Authority::new(author),
-            round,
-            includes,
-        ))
+        Data::new(Block::new_for_test(Authority::new(author), round, includes))
     }
 
     fn rounds(range: std::ops::RangeInclusive<RoundNumber>) -> Vec<Data<Block>> {
@@ -683,6 +652,10 @@ mod tests {
         let mut manager = BlockManager::new(storage.block_reader().clone(), &committee);
         manager.set_kpartial(depth, 3);
         (manager, storage)
+    }
+
+    fn missing_rounds(manager: &BlockManager) -> impl Iterator<Item = RoundNumber> + '_ {
+        manager.missing_blocks().iter().flatten().map(|m| m.round)
     }
 
     fn admitted(
@@ -733,13 +706,7 @@ mod tests {
         let six = admitted(&mut manager, &mut storage, rounds(6..=6));
         assert_eq!(six, (0..4).map(|a| (a, 6)).collect::<Vec<_>>());
         // The rounds below the windows are not missing: they are held.
-        assert!(
-            manager
-                .missing_blocks()
-                .iter()
-                .flatten()
-                .all(|m| m.round <= 2)
-        );
+        assert!(missing_rounds(&manager).all(|round| round <= 2));
     }
 
     #[test]
@@ -751,18 +718,18 @@ mod tests {
         let window: Vec<BlockReference> = rounds(3..=5).iter().map(|b| *b.reference()).collect();
         let root = Data::new(
             Block::new_for_test(
-                crate::authority::Authority::new(0),
+                Authority::new(0),
                 6,
                 rounds(5..=5).iter().map(|b| *b.reference()).collect(),
             )
             .with_window(crate::window::Window::of(6, 4, 4, &window).encode()),
         );
         assert!(admitted(&mut manager, &mut storage, vec![root.clone()]).is_empty());
-        let own = crate::authority::Authority::new(3);
+        let own = Authority::new(3);
         let gaps = manager.window_gaps(8, own, 4);
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].root, *root.reference());
-        assert_eq!(gaps[0].holders, vec![crate::authority::Authority::new(0)]);
+        assert_eq!(gaps[0].holders, vec![Authority::new(0)]);
         let mut slots: Vec<_> = gaps[0]
             .slots
             .iter()
@@ -803,19 +770,15 @@ mod tests {
         assert_eq!(admitted(&mut manager, &mut storage, rounds(1..=1)).len(), 4);
         // A block of round 2 that claims A1 before any vote for it is held.
         let claimer = Data::new(
-            Block::new_for_test(
-                crate::authority::Authority::new(3),
-                2,
-                dense(3, 2).includes().clone(),
-            )
-            .with_claims(vec![BlockReference::new_test(0, 1)]),
+            Block::new_for_test(Authority::new(3), 2, dense(3, 2).includes().clone())
+                .with_claims(vec![BlockReference::new_test(0, 1)]),
         );
         assert!(admitted(&mut manager, &mut storage, vec![claimer]).is_empty());
         // The pull asks the claimer for the votes.
         let unbacked = manager.unbacked_claims();
         assert_eq!(unbacked.len(), 1);
         assert_eq!(unbacked[0].0, BlockReference::new_test(0, 1));
-        assert_eq!(unbacked[0].1, vec![crate::authority::Authority::new(3)]);
+        assert_eq!(unbacked[0].1, vec![Authority::new(3)]);
         // Two votes from round 2 (with the claimer's own, three: a quorum).
         let votes = admitted(&mut manager, &mut storage, vec![dense(0, 2), dense(1, 2)]);
         assert_eq!(votes, vec![(0, 2), (1, 2), (3, 2)]);
@@ -827,23 +790,11 @@ mod tests {
         let (mut manager, mut storage) = kpartial_manager(2);
         // Rounds 3 to 5 held without rounds 1 and 2: rounds 3 to 5 wait, round 2 is missing.
         assert!(admitted(&mut manager, &mut storage, rounds(3..=5)).is_empty());
-        assert!(
-            manager
-                .missing_blocks()
-                .iter()
-                .flatten()
-                .any(|m| m.round == 2)
-        );
+        assert!(missing_rounds(&manager).any(|round| round == 2));
         manager.prune_below(4);
         assert!(manager.blocks_pending.keys().all(|r| r.round >= 4));
         assert_eq!(manager.blocks_pending.len(), 8);
-        assert!(
-            manager
-                .missing_blocks()
-                .iter()
-                .flatten()
-                .all(|m| m.round >= 4)
-        );
+        assert!(missing_rounds(&manager).all(|round| round >= 4));
         // What remains still admits: round 6 has its windows (rounds 4 and 5) held.
         let six = admitted(&mut manager, &mut storage, rounds(6..=6));
         assert_eq!(six.len(), 4);

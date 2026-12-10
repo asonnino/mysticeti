@@ -87,6 +87,8 @@ impl BaseCommitter {
     /// `validity` (`f + c + 1`) authors.
     pub(crate) fn set_kpartial(&mut self, depth: u64, validity: Stake) {
         self.kpartial = Some((depth, validity));
+        // The K-partial rule has no fast path.
+        self.fast_path = None;
     }
 
     /// Forget the memoised supports of slots below `round`, which are no longer queried.
@@ -117,7 +119,7 @@ impl BaseCommitter {
             anchor_link_size: 1,
             wave_length,
             merged_certificates: wave_length == 2,
-            leader_count: std::num::NonZeroUsize::new(1).unwrap(),
+            leader_count: std::num::NonZeroUsize::MIN,
             pipeline: false,
             leader_wait: false,
             require_crypto: false,
@@ -200,9 +202,7 @@ impl BaseCommitter {
     /// the specified leader (`leader_block`).
     fn is_vote(&self, potential_vote: &Data<Block>, leader_block: &Data<Block>) -> bool {
         if self.kpartial.is_some() {
-            // A vote is a reference one round above.
-            return potential_vote.round() == leader_block.round() + 1
-                && potential_vote.includes().contains(leader_block.reference());
+            return crate::sparse::sparse_votes(potential_vote, leader_block.reference());
         }
         let (author, round) = leader_block.author_round();
         self.find_support((author, round), potential_vote) == Some(*leader_block.reference())
@@ -231,10 +231,7 @@ impl BaseCommitter {
         false
     }
 
-    /// Check whether the specified decision-round block references a certificate for
-    /// `leader_block` (the vote-and-certify pattern), or claims it is certified (the
-    /// three-round row of the K-partial sparse design, whose sparse blocks reference only the
-    /// leaders below them).
+    /// Whether `decision_block` claims `leader_block` or references a certificate for it.
     fn carries_certificate(
         &self,
         decision_block: &Data<Block>,
@@ -411,10 +408,6 @@ impl BaseCommitter {
         let Some(fast_path) = &self.fast_path else {
             return false;
         };
-        if self.kpartial.is_some() {
-            // The K-partial rule has no fast path.
-            return false;
-        }
         let mut votes_stake_aggregator = StakeAggregator::new(fast_path.commit_quorum);
         for voting_block in voting_blocks {
             let authority = voting_block.reference().authority;

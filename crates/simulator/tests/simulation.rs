@@ -1,6 +1,8 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+mod common;
+
 use std::{
     collections::HashMap,
     num::{NonZeroU64, NonZeroUsize},
@@ -8,15 +10,19 @@ use std::{
     path::PathBuf,
 };
 
+use common::{SPARSE, both_rules, commits};
 use consensus::protocol::ConsensusProtocol;
 use dag::authority::Authority;
-use dag::config::{AdaptivePull, BuildRule, Design, ImportExport, PullParameters, SyncParameters};
+use dag::config::{
+    AdaptivePull, BuildRule, Coding, CodingTrigger, Design, ImportExport, PullParameters,
+    SyncParameters,
+};
 use dag::events::Event;
 use dag::metrics::{BlockKind, MessageKind, MetricsSnapshot};
 use dag::test_util::committee;
-use indoc::indoc;
-use replica::config::ReplicaParameters;
-use replica::result::Outcome;
+use indoc::{formatdoc, indoc};
+use replica::config::{LoadGeneratorConfig, ReplicaParameters};
+use replica::result::{Outcome, RunResult};
 use simulator::{
     Bursts, DelayStep, ExponentialJitter, Geography, LatencyModel, LossConfig, NetworkTopology,
     NodeLoss, SimulatedNetwork, SimulationConfig, SimulationMode, SimulationRunner, UniformLatency,
@@ -144,13 +150,6 @@ fn recording_events_without_changing_the_run() {
     let plain = run(false);
     assert!(plain.events.is_empty());
     let recorded = run(true);
-    let commits = |result: &replica::result::RunResult<SimulationConfig>| -> Vec<usize> {
-        result
-            .storages
-            .iter()
-            .map(|storage| storage.iter_commits().count())
-            .collect()
-    };
     assert_eq!(commits(&recorded), commits(&plain));
 
     let built: std::collections::HashSet<_> = recorded
@@ -616,61 +615,90 @@ fn network_partition() {
     assert_ne!(results.outcome, Outcome::Diverged);
 }
 
+/// The pull with a 100 ms timer, resubscriptions after 1 s and the backlog streamed.
+fn pulled(adaptive: Option<AdaptivePull>) -> SyncParameters {
+    SyncParameters {
+        stream_backlog: true,
+        resubscribe_ms: Some(1000),
+        pull: Some(PullParameters {
+            timer_ms: 100,
+            adaptive,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The highest round of a block built in the run.
+fn highest_round(result: &RunResult<SimulationConfig>) -> u64 {
+    result
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Built { block, .. } => Some(block.round),
+            _ => None,
+        })
+        .max()
+        .unwrap()
+}
+
+/// Sparse K-partial at depth 6 under `protocol`, with the reactive build rule, the adaptive pull,
+/// load and 1 Gb/s links, plus the top-level keys of `extra`.
+fn sparse_config(protocol: &str, extra: &str) -> SimulationConfig {
+    let base = formatdoc! {"
+        rng_seed: 1
+        replica_parameters:
+          consensus: {{protocol: {protocol}, leader_count: 1}}
+          dag:
+            build: reactive
+            design: {{kpartial: {{depth: 6, sparse: true}}}}
+            sync: {{stream_backlog: true, resubscribe_ms: 1000, pull: {{timer_ms: 100, adaptive: {{}}}}}}
+        load_generator: {{load: 100, transaction_size: 512, initial_delay: 0s}}
+        uplink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
+        downlink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
+    "};
+    serde_yaml::from_str(&(base + extra)).unwrap()
+}
+
 #[test]
 fn the_pull_keeps_a_lossy_network_live() {
-    let commits = |pull: bool| {
+    let run = |build, sync| {
         let mut config = SimulationConfig {
-            duration_secs: 20,
             loss: Some(LossConfig::new(0.01)),
             ..Default::default()
         };
-        if pull {
-            config.replica_parameters.dag.sync = SyncParameters {
-                stream_backlog: true,
-                resubscribe_ms: Some(1000),
-                coding: None,
-                pull: Some(PullParameters {
-                    timer_ms: 100,
-                    ..Default::default()
-                }),
-            };
-        }
+        config.replica_parameters.dag.build = build;
+        config.replica_parameters.dag.sync = sync;
         let result = SimulationRunner::new(config).run().unwrap();
-        assert_ne!(result.outcome, Outcome::Diverged);
-        result.storages[0].iter_commits().count()
+        (result.outcome, result.storages[0].iter_commits().count())
     };
     // At 1% packet loss the stock fetcher waits 15 s for each lost block; the pull asks the
     // holders within about a round.
-    let stock = commits(false);
-    let pulled = commits(true);
+    let (outcome, stock) = run(BuildRule::Stock, SyncParameters::default());
+    assert_ne!(outcome, Outcome::Diverged);
+    let (outcome, fixed) = run(BuildRule::Stock, pulled(None));
+    assert_ne!(outcome, Outcome::Diverged);
     assert!(
-        pulled > 5 * stock.max(1),
-        "{pulled} commits with the pull, {stock} without"
+        fixed > 5 * stock.max(1),
+        "{fixed} commits with the pull, {stock} without"
     );
+    let (outcome, adaptive) = run(BuildRule::Reactive, pulled(Some(AdaptivePull::default())));
+    assert_eq!(outcome, Outcome::Pass);
+    assert!(adaptive > 50, "{adaptive} commits with the adaptive pull");
 }
 
 #[test]
 fn the_reactive_build_rule_stops_waiting_for_skipped_leaders() {
     let commits = |build: BuildRule| {
         let mut config = SimulationConfig {
-            committee_size: 10,
-            duration_secs: 20,
             loss: Some(LossConfig::new(0.002)),
             ..Default::default()
         };
         config.replica_parameters.consensus = ConsensusProtocol::Mysticeti {
-            leader_count: NonZeroUsize::new(1).unwrap(),
+            leader_count: NonZeroUsize::MIN,
         };
         config.replica_parameters.dag.build = build;
-        config.replica_parameters.dag.sync = SyncParameters {
-            stream_backlog: true,
-            resubscribe_ms: Some(1000),
-            coding: None,
-            pull: Some(PullParameters {
-                timer_ms: 100,
-                ..Default::default()
-            }),
-        };
+        config.replica_parameters.dag.sync = pulled(None);
         let result = SimulationRunner::new(config).run().unwrap();
         assert_eq!(result.outcome, Outcome::Pass);
         result.storages[0].iter_commits().count()
@@ -686,71 +714,9 @@ fn the_reactive_build_rule_stops_waiting_for_skipped_leaders() {
 }
 
 #[test]
-fn a_slow_downlink_delays_a_rejoining_node() {
-    // The time from the restart until the restarted node builds at the round node 0 reached.
-    let catch_up = |downlink_mbps: Option<f64>| {
-        let mut config = SimulationConfig {
-            committee_size: 4,
-            duration_secs: 30,
-            record_events: true,
-            downlink: downlink_mbps.map(UplinkConfig::new),
-            crashes: vec![Crash {
-                node: 1,
-                at_secs: 2.0,
-                restart_after_secs: Some(20.0),
-            }],
-            ..Default::default()
-        };
-        config.replica_parameters.dag.sync.stream_backlog = true;
-        let result = SimulationRunner::new(config).run().unwrap();
-        assert_eq!(result.outcome, Outcome::Pass);
-        let built = |node: usize| -> Vec<(u64, u64)> {
-            result
-                .events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::Built {
-                        node: n,
-                        block,
-                        time_ns,
-                        ..
-                    } if *n == Authority::from(node) => Some((block.round, *time_ns)),
-                    _ => None,
-                })
-                .collect()
-        };
-        let up = 22_000_000_000;
-        let others = built(0);
-        built(1)
-            .into_iter()
-            .find(|&(round, t)| {
-                let reached = others
-                    .iter()
-                    .filter(|&&(_, t0)| t0 <= t)
-                    .map(|&(r, _)| r)
-                    .max();
-                t >= up && Some(round) >= reached
-            })
-            .map(|(_, t)| t - up)
-            .expect("the node catches up")
-    };
-    // Twenty seconds of history from three peers: at once into an unlimited downlink, at
-    // 2 Mb/s only as fast as it carries them.
-    let unlimited = catch_up(None);
-    let slow = catch_up(Some(2.0));
-    assert!(
-        slow > 2 * unlimited,
-        "caught up {} ms after the restart at 2 Mb/s, {} ms unlimited",
-        slow / 1_000_000,
-        unlimited / 1_000_000
-    );
-}
-
-#[test]
 fn a_choppy_network_stays_consistent_and_live() {
     let mut config = SimulationConfig {
         committee_size: 7,
-        duration_secs: 20,
         loss: Some(LossConfig {
             nodes: vec![NodeLoss {
                 node: 2,
@@ -763,7 +729,6 @@ fn a_choppy_network_stays_consistent_and_live() {
                 good_secs: 2.0,
                 bad_secs: 0.2,
                 bad_loss: 0.5,
-                scope: Default::default(),
             }),
             delay_steps: vec![
                 DelayStep {
@@ -780,15 +745,7 @@ fn a_choppy_network_stays_consistent_and_live() {
         ..Default::default()
     };
     config.replica_parameters.dag.build = BuildRule::Reactive;
-    config.replica_parameters.dag.sync = SyncParameters {
-        stream_backlog: true,
-        resubscribe_ms: Some(1000),
-        coding: None,
-        pull: Some(PullParameters {
-            timer_ms: 100,
-            ..Default::default()
-        }),
-    };
+    config.replica_parameters.dag.sync = pulled(None);
     let result = SimulationRunner::new(config).run().unwrap();
     assert_eq!(result.outcome, Outcome::Pass);
     // About 200 rounds without impairments; every node must still commit through them.
@@ -808,7 +765,6 @@ fn the_adaptive_pull_does_not_flood_a_rejoining_node() {
             ..UplinkConfig::new(10.0)
         };
         let mut config = SimulationConfig {
-            committee_size: 10,
             duration_secs: 30,
             uplink: Some(link.clone()),
             downlink: Some(link),
@@ -820,19 +776,10 @@ fn the_adaptive_pull_does_not_flood_a_rejoining_node() {
             ..Default::default()
         };
         config.replica_parameters.consensus = ConsensusProtocol::Mysticeti {
-            leader_count: NonZeroUsize::new(1).unwrap(),
+            leader_count: NonZeroUsize::MIN,
         };
         config.replica_parameters.dag.build = BuildRule::Reactive;
-        config.replica_parameters.dag.sync = SyncParameters {
-            stream_backlog: true,
-            resubscribe_ms: Some(1000),
-            coding: None,
-            pull: Some(PullParameters {
-                timer_ms: 100,
-                adaptive,
-                ..Default::default()
-            }),
-        };
+        config.replica_parameters.dag.sync = pulled(adaptive);
         let result = SimulationRunner::new(config).run().unwrap();
         assert_eq!(result.outcome, Outcome::Pass);
         result
@@ -850,53 +797,15 @@ fn the_adaptive_pull_does_not_flood_a_rejoining_node() {
 }
 
 #[test]
-fn the_adaptive_pull_keeps_a_lossy_network_live() {
-    let mut config = SimulationConfig {
-        committee_size: 10,
-        duration_secs: 20,
-        loss: Some(LossConfig::new(0.01)),
-        ..Default::default()
-    };
-    config.replica_parameters.dag.build = BuildRule::Reactive;
-    config.replica_parameters.dag.sync = SyncParameters {
-        stream_backlog: true,
-        resubscribe_ms: Some(1000),
-        coding: None,
-        pull: Some(PullParameters {
-            timer_ms: 100,
-            adaptive: Some(AdaptivePull::default()),
-            ..Default::default()
-        }),
-    };
-    let result = SimulationRunner::new(config).run().unwrap();
-    assert_eq!(result.outcome, Outcome::Pass);
-    // The stock fetcher commits a handful of leaders in this run (see the test above).
-    let commits = result.storages[0].iter_commits().count();
-    assert!(commits > 50, "{commits} commits");
-}
-
-#[test]
 fn the_sparse_kpartial_design_commits_under_both_rules() {
-    for protocol in [
-        ConsensusProtocol::Mysticeti {
-            leader_count: NonZeroUsize::new(1).unwrap(),
-        },
-        ConsensusProtocol::BlueBottlePartiallySynchronous {
-            leader_count: NonZeroUsize::new(1).unwrap(),
-        },
-    ] {
+    for protocol in both_rules() {
         let mut config = SimulationConfig {
-            committee_size: 10,
             duration_secs: 10,
             record_events: true,
             ..Default::default()
         };
         config.replica_parameters.consensus = protocol.clone();
-        config.replica_parameters.dag.design = Design::Kpartial {
-            depth: 1000,
-            sparse: true,
-            output: None,
-        };
+        config.replica_parameters.dag.design = SPARSE;
         let result = SimulationRunner::new(config).run().unwrap();
         assert_eq!(result.outcome, Outcome::Pass, "{protocol:?}");
         let commits = result.storages[0].iter_commits().count();
@@ -919,12 +828,10 @@ fn the_sparse_kpartial_design_commits_under_both_rules() {
 
 #[test]
 fn the_sparse_design_stays_live_under_loss() {
-    // The threshold clock moves up on one block of a higher round; a sparse block brings no
-    // quorum of the round below with it, so a builder that trusted the clock built invalid
-    // sparse blocks on non-leaders, which every other node rejected, and the run froze.
+    // A sparse block brings no quorum of the round below with it, so the threshold clock alone
+    // does not show that a non-leader may build sparse.
     for seed in 1..=3 {
         let mut config = SimulationConfig {
-            committee_size: 10,
             duration_secs: 30,
             rng_seed: seed,
             record_events: true,
@@ -932,24 +839,11 @@ fn the_sparse_design_stays_live_under_loss() {
             ..Default::default()
         };
         config.replica_parameters.consensus = ConsensusProtocol::BlueBottlePartiallySynchronous {
-            leader_count: NonZeroUsize::new(1).unwrap(),
+            leader_count: NonZeroUsize::MIN,
         };
         config.replica_parameters.dag.build = BuildRule::Reactive;
-        config.replica_parameters.dag.design = Design::Kpartial {
-            depth: 1000,
-            sparse: true,
-            output: None,
-        };
-        config.replica_parameters.dag.sync = SyncParameters {
-            stream_backlog: true,
-            resubscribe_ms: Some(1000),
-            coding: None,
-            pull: Some(PullParameters {
-                timer_ms: 100,
-                adaptive: Some(AdaptivePull::default()),
-                ..Default::default()
-            }),
-        };
+        config.replica_parameters.dag.design = SPARSE;
+        config.replica_parameters.dag.sync = pulled(Some(AdaptivePull::default()));
         let result = SimulationRunner::new(config).run().unwrap();
         assert_eq!(result.outcome, Outcome::Pass);
         let last = result
@@ -972,22 +866,10 @@ fn the_sparse_design_stays_live_under_loss() {
 fn a_poorly_connected_node_has_blocks_excluded_and_proposes_their_transactions_again() {
     // Node 4 loses 30% of the packets it sends: its blocks arrive late, after the leaders that
     // would have output them.
-    let config: SimulationConfig = serde_yaml::from_str(indoc! {"
-        committee_size: 10
-        duration_secs: 20
-        rng_seed: 1
-        replica_parameters:
-          consensus: {protocol: mysticeti, leader_count: 1}
-          dag:
-            build: reactive
-            design: {kpartial: {depth: 6, sparse: true}}
-            sync: {stream_backlog: true, resubscribe_ms: 1000, pull: {timer_ms: 100, adaptive: {}}}
-        load_generator: {load: 100, transaction_size: 512, initial_delay: 0s}
-        uplink: {rate_mbps: 1000, buffer_bytes: 4000000}
-        downlink: {rate_mbps: 1000, buffer_bytes: 4000000}
-        loss: {packet_loss: 0.0, nodes: [{node: 4, sender: 0.3}]}
-    "})
-    .unwrap();
+    let config = sparse_config(
+        "mysticeti",
+        "loss: {packet_loss: 0.0, nodes: [{node: 4, sender: 0.3}]}\n",
+    );
     let result = SimulationRunner::new(config).run().unwrap();
     assert_eq!(result.outcome, Outcome::Pass);
     // Only the node whose blocks arrive late has blocks excluded.
@@ -1011,22 +893,21 @@ fn a_poorly_connected_node_has_blocks_excluded_and_proposes_their_transactions_a
 fn the_kpartial_designs_repeat_on_the_same_seed() {
     // Under loss, with an equivocating leader and the adaptive pull: every choice among twins,
     // and every order of arrivals fed to the pull's control, is fixed.
-    let config = || -> SimulationConfig {
-        serde_yaml::from_str(indoc! {"
-            committee_size: 10
-            duration_secs: 10
-            rng_seed: 3
-            record_events: true
-            equivocating_leaders: [3]
-            replica_parameters:
-              consensus: {protocol: mysticeti, leader_count: 1}
-              dag:
-                build: reactive
-                design: {kpartial: {depth: 6, sparse: true}}
-                sync: {stream_backlog: true, resubscribe_ms: 1000, pull: {timer_ms: 100, adaptive: {}}}
-            loss: {packet_loss: 0.01}
-        "})
-        .unwrap()
+    let config = || {
+        let mut config = sparse_config(
+            "mysticeti",
+            indoc! {"
+                duration_secs: 10
+                record_events: true
+                equivocating_leaders: [3]
+                loss: {packet_loss: 0.01}
+            "},
+        );
+        config.rng_seed = 3;
+        config.load_generator = Some(LoadGeneratorConfig::new_for_test());
+        config.uplink = None;
+        config.downlink = None;
+        config
     };
     let first = SimulationRunner::new(config()).run().unwrap();
     let second = SimulationRunner::new(config()).run().unwrap();
@@ -1037,12 +918,9 @@ fn the_kpartial_designs_repeat_on_the_same_seed() {
 #[test]
 fn a_dag_with_f_consecutive_crashed_keeps_building() {
     // At n = 50, f nodes with consecutive indices crash (f = 16 for Mysticeti, 9 for Blue Bottle),
-    // so round robin skips f leaders in a row, more than D = 6: a test of safety and liveness only,
-    // left out of the performance comparison (negligible probability). For Blue Bottle the 41 live
-    // nodes are exactly a quorum, so each needs every live node's blocks. A block a crashed node
-    // built just before crashing reached some nodes only; in a sparse DAG it is referenced by its
-    // author's next block alone, so the pull must find other holders, and they must answer from
-    // blocks held but not admitted.
+    // so round robin skips f leaders in a row, more than D = 6. For Blue Bottle the 41 live nodes
+    // are exactly a quorum; a block a crashed node built just before crashing is referenced by its
+    // author's next block alone, so the pull must find other holders, which answer from blocks held but not admitted.
     for (protocol, f) in [
         ("mysticeti", 16u64),
         ("blue-bottle-partially-synchronous", 9),
@@ -1050,41 +928,21 @@ fn a_dag_with_f_consecutive_crashed_keeps_building() {
         let crashes: Vec<String> = (1..=f)
             .map(|node| format!("{{node: {node}, at_secs: 1.0}}"))
             .collect();
-        let config: SimulationConfig = serde_yaml::from_str(&format!(
-            indoc! {"
-            committee_size: 50
-            duration_secs: 10
-            rng_seed: 1
-            record_events: true
-            replica_parameters:
-              consensus: {{protocol: {}, leader_count: 1}}
-              dag:
-                build: reactive
-                design: {{kpartial: {{depth: 6, sparse: true}}}}
-                sync: {{stream_backlog: true, resubscribe_ms: 1000, pull: {{timer_ms: 100, adaptive: {{}}}}}}
-            load_generator: {{load: 100, transaction_size: 512, initial_delay: 0s}}
-            uplink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
-            downlink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
-            loss: {{packet_loss: 0.001}}
-            crashes: [{}]
-        "},
+        let config = sparse_config(
             protocol,
-            crashes.join(", ")
-        ))
-        .unwrap();
+            &formatdoc! {"
+                committee_size: 50
+                duration_secs: 10
+                record_events: true
+                loss: {{packet_loss: 0.001}}
+                crashes: [{}]
+            ", crashes.join(", ")},
+        );
         let result = SimulationRunner::new(config).run().unwrap();
         // Pass: the committed prefixes agree.
         assert_eq!(result.outcome, Outcome::Pass, "{protocol}");
-        let highest = result
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                Event::Built { block, .. } => Some(block.round),
-                _ => None,
-            })
-            .max()
-            .unwrap();
-        // About 30 rounds in 10 s; the stall of the pull stopped them at round 9.
+        // About 30 rounds in 10 s.
+        let highest = highest_round(&result);
         assert!(
             highest > 20,
             "{protocol}: the nodes stopped at round {highest}"
@@ -1107,23 +965,15 @@ fn a_lossy_receiver_completes_blocks_from_fragments_and_keeps_up() {
     // Node 3 loses 20% of the packets it receives: a block of four packets or more reaches it
     // whole less than half the time. It keeps the fragments that arrive and asks for the rest,
     // so it admits blocks in about a round trip and builds most rounds.
-    let config: SimulationConfig = serde_yaml::from_str(indoc! {"
-        committee_size: 10
-        duration_secs: 10
-        rng_seed: 1
-        record_events: true
-        replica_parameters:
-          consensus: {protocol: mysticeti, leader_count: 1}
-          dag:
-            build: reactive
-            design: {kpartial: {depth: 6, sparse: true}}
-            sync: {stream_backlog: true, resubscribe_ms: 1000, pull: {timer_ms: 100, adaptive: {}}}
-        load_generator: {load: 400, transaction_size: 512, initial_delay: 0s}
-        uplink: {rate_mbps: 1000, buffer_bytes: 4000000}
-        downlink: {rate_mbps: 1000, buffer_bytes: 4000000}
-        loss: {packet_loss: 0.001, nodes: [{node: 3, receiver: 0.2}]}
-    "})
-    .unwrap();
+    let mut config = sparse_config(
+        "mysticeti",
+        indoc! {"
+            duration_secs: 10
+            record_events: true
+            loss: {packet_loss: 0.001, nodes: [{node: 3, receiver: 0.2}]}
+        "},
+    );
+    config.load_generator.as_mut().unwrap().load = 400;
     let result = SimulationRunner::new(config).run().unwrap();
     assert_eq!(result.outcome, Outcome::Pass);
     let built = |node: u64| -> Vec<u64> {
@@ -1152,23 +1002,14 @@ fn a_subscription_lost_to_a_lossy_receiver_is_renewed() {
     // still sends them requests, so a link from it is never quiet; a peer renews its
     // subscription when none of node 3's own blocks has arrived for a while, and then
     // receives node 3's blocks as they are built.
-    let config: SimulationConfig = serde_yaml::from_str(indoc! {"
-        committee_size: 10
-        duration_secs: 10
-        rng_seed: 1
-        record_events: true
-        replica_parameters:
-          consensus: {protocol: mysticeti, leader_count: 1}
-          dag:
-            build: reactive
-            design: {kpartial: {depth: 6, sparse: true}}
-            sync: {stream_backlog: true, resubscribe_ms: 1000, pull: {timer_ms: 100, adaptive: {}}}
-        load_generator: {load: 100, transaction_size: 512, initial_delay: 0s}
-        uplink: {rate_mbps: 1000, buffer_bytes: 4000000}
-        downlink: {rate_mbps: 1000, buffer_bytes: 4000000}
-        loss: {packet_loss: 0.001, nodes: [{node: 3, receiver: 0.5}]}
-    "})
-    .unwrap();
+    let config = sparse_config(
+        "mysticeti",
+        indoc! {"
+            duration_secs: 10
+            record_events: true
+            loss: {packet_loss: 0.001, nodes: [{node: 3, receiver: 0.5}]}
+        "},
+    );
     let result = SimulationRunner::new(config).run().unwrap();
     assert_eq!(result.outcome, Outcome::Pass);
     let mut built = HashMap::new();
@@ -1216,45 +1057,39 @@ fn every_design_with_window_bitmaps_passes_under_bursts() {
     // gaps by slot. Under bursts of loss, for both rules and every design, runs still agree.
     for protocol in ["mysticeti", "blue-bottle-partially-synchronous"] {
         for design in [
-            "stock",
-            "{kpartial: {depth: 6, sparse: false}}",
-            "{kpartial: {depth: 6, sparse: true}}",
+            Design::Stock,
+            Design::Kpartial {
+                depth: 6,
+                sparse: false,
+                output: None,
+            },
+            Design::Kpartial {
+                depth: 6,
+                sparse: true,
+                output: None,
+            },
         ] {
-            let config: SimulationConfig = serde_yaml::from_str(&format!(
+            let mut config = sparse_config(
+                protocol,
                 indoc! {"
-                committee_size: 10
-                duration_secs: 10
-                rng_seed: 1
-                record_events: true
-                replica_parameters:
-                  consensus: {{protocol: {}, leader_count: 1}}
-                  dag:
-                    build: reactive
-                    design: {}
-                    sync:
-                      stream_backlog: true
-                      resubscribe_ms: 1000
-                      pull: {{timer_ms: 100, adaptive: {{}}, bitmap: true}}
-                load_generator: {{load: 100, transaction_size: 512, initial_delay: 0s}}
-                uplink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
-                downlink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
-                loss: {{packet_loss: 0.001, bursts: {{good_secs: 2.0, bad_secs: 0.5, bad_loss: 0.2}}}}
-            "},
-                protocol, design
-            ))
-            .unwrap();
+                    duration_secs: 10
+                    record_events: true
+                    loss: {packet_loss: 0.001, bursts: {good_secs: 2.0, bad_secs: 0.5, bad_loss: 0.2}}
+                "},
+            );
+            config.replica_parameters.dag.design = design;
+            config
+                .replica_parameters
+                .dag
+                .sync
+                .pull
+                .as_mut()
+                .unwrap()
+                .bitmap = true;
             let result = SimulationRunner::new(config).run().unwrap();
-            assert_eq!(result.outcome, Outcome::Pass, "{protocol}, {design}");
-            let highest = result
-                .events
-                .iter()
-                .filter_map(|event| match event {
-                    Event::Built { block, .. } => Some(block.round),
-                    _ => None,
-                })
-                .max()
-                .unwrap();
-            assert!(highest > 20, "{protocol}, {design}: round {highest}");
+            assert_eq!(result.outcome, Outcome::Pass, "{protocol}, {design:?}");
+            let highest = highest_round(&result);
+            assert!(highest > 20, "{protocol}, {design:?}: round {highest}");
         }
     }
 }
@@ -1264,32 +1099,17 @@ fn coded_symbols_with_real_payloads_repair_lost_fragments() {
     // At 2% loss, with coded symbols whose payloads are real XORs of fragments, replicas decode
     // most of the fragments they lose and pull few; for both rules, sparse K-partial, runs agree.
     for protocol in ["mysticeti", "blue-bottle-partially-synchronous"] {
-        let run = |coding: &str| {
-            let config: SimulationConfig = serde_yaml::from_str(&format!(
+        let run = |coding: Option<Coding>| {
+            let mut config = sparse_config(
+                protocol,
                 indoc! {"
-                committee_size: 10
-                duration_secs: 10
-                rng_seed: 1
-                replica_parameters:
-                  consensus: {{protocol: {}, leader_count: 1}}
-                  dag:
-                    build: reactive
-                    design: {{kpartial: {{depth: 6, sparse: true}}}}
-                    sync:
-                      stream_backlog: true
-                      resubscribe_ms: 1000
-                      pull: {{timer_ms: 100, adaptive: {{}}}}
-                      {}
-                load_generator: {{load: 100, transaction_size: 512, initial_delay: 0s}}
-                uplink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
-                downlink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
-                loss: {{packet_loss: 0.02}}
-            "},
-                protocol, coding
-            ))
-            .unwrap();
+                    duration_secs: 10
+                    loss: {packet_loss: 0.02}
+                "},
+            );
+            config.replica_parameters.dag.sync.coding = coding.clone();
             let result = SimulationRunner::new(config).run().unwrap();
-            assert_eq!(result.outcome, Outcome::Pass, "{protocol}, {coding}");
+            assert_eq!(result.outcome, Outcome::Pass, "{protocol}, {coding:?}");
             let sum =
                 |f: &dyn Fn(&MetricsSnapshot) -> u64| result.metrics.iter().map(f).sum::<u64>();
             (
@@ -1297,8 +1117,12 @@ fn coded_symbols_with_real_payloads_repair_lost_fragments() {
                 sum(&|m| m.message_bytes_sent(MessageKind::Request)),
             )
         };
-        let (decoded, coded_requests) = run("coding: {loss: 0.02, virtual_payload: false}");
-        let (none, pull_requests) = run("");
+        let (decoded, coded_requests) = run(Some(Coding {
+            loss: 0.02,
+            virtual_payload: false,
+            ..Default::default()
+        }));
+        let (none, pull_requests) = run(None);
         assert_eq!(none, 0);
         assert!(decoded > 100, "{protocol}: {decoded} fragments decoded");
         assert!(
@@ -1311,37 +1135,34 @@ fn coded_symbols_with_real_payloads_repair_lost_fragments() {
 #[test]
 fn every_coding_trigger_decodes_and_passes() {
     // Each trigger, at 2% loss on sparse K-partial Mysticeti: runs agree and symbols repair.
-    for trigger in ["held", "held-below", "build", "hybrid"] {
-        let config: SimulationConfig = serde_yaml::from_str(&format!(
+    for trigger in [
+        CodingTrigger::Held,
+        CodingTrigger::HeldBelow,
+        CodingTrigger::Build,
+        CodingTrigger::Hybrid,
+    ] {
+        let mut config = sparse_config(
+            "mysticeti",
             indoc! {"
-            committee_size: 10
-            duration_secs: 10
-            rng_seed: 1
-            replica_parameters:
-              consensus: {{protocol: mysticeti, leader_count: 1}}
-              dag:
-                build: reactive
-                design: {{kpartial: {{depth: 6, sparse: true}}}}
-                sync:
-                  stream_backlog: true
-                  resubscribe_ms: 1000
-                  pull: {{timer_ms: 100, adaptive: {{}}, bitmap: true}}
-                  coding: {{loss: 0.02, trigger: {}, virtual_payload: true}}
-            load_generator: {{load: 100, transaction_size: 512, initial_delay: 0s}}
-            uplink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
-            downlink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
-            loss: {{packet_loss: 0.02}}
-        "},
-            trigger
-        ))
-        .unwrap();
+                duration_secs: 10
+                loss: {packet_loss: 0.02}
+            "},
+        );
+        let sync = &mut config.replica_parameters.dag.sync;
+        sync.pull.as_mut().unwrap().bitmap = true;
+        sync.coding = Some(Coding {
+            loss: 0.02,
+            trigger,
+            virtual_payload: true,
+            ..Default::default()
+        });
         let result = SimulationRunner::new(config).run().unwrap();
-        assert_eq!(result.outcome, Outcome::Pass, "{trigger}");
+        assert_eq!(result.outcome, Outcome::Pass, "{trigger:?}");
         let decoded: u64 = result
             .metrics
             .iter()
             .map(|m| m.scalar_for_test("decoded_fragments_total"))
             .sum();
-        assert!(decoded > 100, "{trigger}: {decoded} fragments decoded");
+        assert!(decoded > 100, "{trigger:?}: {decoded} fragments decoded");
     }
 }

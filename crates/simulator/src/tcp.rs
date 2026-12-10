@@ -23,71 +23,34 @@ use serde::{Deserialize, Serialize};
 use tokio::{select, sync::mpsc};
 
 use crate::{
-    context::SimulatorContext, executor::Sleep, latency::LinkLatency, loss::LinkLoss,
-    uplink::Uplink,
+    context::SimulatorContext,
+    executor::Sleep,
+    latency::LinkLatency,
+    loss::{LinkLoss, kept},
+    uplink::{LENGTH_FRAME, Uplink},
 };
 
-/// Bytes of the length frame in front of each message in the stream.
-const LENGTH_FRAME: u64 = 4;
+/// Every link a TCP-like byte stream; its parameters are the constants below, which follow
+/// Linux.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct TcpConfig {}
 
-/// Parameters of every TCP-like link; the defaults follow Linux.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(default)]
-pub struct TcpConfig {
-    /// Initial congestion window, in segments.
-    pub initial_window: u64,
-    /// Floor of the retransmission timeout, also the extra wait of a probe with one segment
-    /// out (the receiver may delay its acknowledgement).
-    pub min_rto_ms: u64,
-    /// Retransmission timeout before the first RTT sample.
-    pub initial_rto_ms: u64,
-    pub max_rto_ms: u64,
-    /// Bytes written and not yet acknowledged beyond which the link takes no new message.
-    pub send_buffer_bytes: u64,
-    /// After an idle period longer than the timeout, the window halves per timeout elapsed,
-    /// down to the initial window.
-    pub slow_start_after_idle: bool,
-    /// CUBIC's multiplicative decrease.
-    pub beta: f64,
-    /// CUBIC's scaling constant, for a window in segments and time in seconds.
-    pub cubic_c: f64,
-    /// Largest congestion window, in segments (the receive window).
-    pub max_window: u64,
-}
-
-impl Default for TcpConfig {
-    fn default() -> Self {
-        Self {
-            initial_window: 10,
-            min_rto_ms: 200,
-            initial_rto_ms: 1000,
-            max_rto_ms: 120_000,
-            send_buffer_bytes: 4 << 20,
-            slow_start_after_idle: true,
-            beta: 0.7,
-            cubic_c: 0.4,
-            max_window: 4096,
-        }
-    }
-}
-
-impl TcpConfig {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.initial_window == 0 || self.max_window < self.initial_window {
-            return Err("tcp windows must satisfy 0 < initial_window <= max_window".to_string());
-        }
-        if !(self.beta > 0.0 && self.beta < 1.0 && self.cubic_c.is_finite() && self.cubic_c > 0.0) {
-            return Err("tcp beta must lie in (0, 1) and cubic_c be positive".to_string());
-        }
-        if self.min_rto_ms == 0 || self.min_rto_ms > self.max_rto_ms {
-            return Err("tcp timeouts must satisfy 0 < min_rto_ms <= max_rto_ms".to_string());
-        }
-        if self.send_buffer_bytes == 0 {
-            return Err("tcp send buffer must be positive".to_string());
-        }
-        Ok(())
-    }
-}
+/// Initial congestion window, in segments.
+const INITIAL_WINDOW: u64 = 10;
+/// Largest congestion window, in segments (the receive window).
+const MAX_WINDOW: u64 = 4096;
+/// Floor of the retransmission timeout, also the extra wait of a probe with one segment out
+/// (the receiver may delay its acknowledgement).
+const MIN_RTO: Duration = Duration::from_millis(200);
+/// Retransmission timeout before the first RTT sample.
+const INITIAL_RTO: Duration = Duration::from_secs(1);
+const MAX_RTO: Duration = Duration::from_secs(120);
+/// Bytes written and not yet acknowledged beyond which the link takes no new message.
+const SEND_BUFFER_BYTES: u64 = 4 << 20;
+/// CUBIC's multiplicative decrease.
+const BETA: f64 = 0.7;
+/// CUBIC's scaling constant, for a window in segments and time in seconds.
+const CUBIC_C: f64 = 0.4;
 
 fn ms(x: u64) -> Duration {
     Duration::from_millis(x)
@@ -131,7 +94,6 @@ pub(crate) struct Transmission {
 
 /// The sending end of a connection.
 pub(crate) struct Sender {
-    config: TcpConfig,
     mss: u64,
     written: u64,
     segmented: u64,
@@ -168,10 +130,9 @@ pub(crate) struct Sender {
 }
 
 impl Sender {
-    pub fn new(config: TcpConfig, mss: u64) -> Self {
-        let cwnd = config.initial_window as f64;
+    pub fn new(mss: u64) -> Self {
+        let cwnd = INITIAL_WINDOW as f64;
         Self {
-            config,
             mss,
             written: 0,
             segmented: 0,
@@ -221,13 +182,11 @@ impl Sender {
     }
 
     fn rto(&self) -> Duration {
-        let floor = ms(self.config.min_rto_ms);
         let base = match self.srtt {
-            None => ms(self.config.initial_rto_ms),
-            Some(srtt) => srtt + (4 * self.rttvar).max(floor),
+            None => INITIAL_RTO,
+            Some(srtt) => srtt + (4 * self.rttvar).max(MIN_RTO),
         };
-        let max = ms(self.config.max_rto_ms);
-        base.saturating_mul(1 << self.backoff.min(16)).min(max)
+        base.saturating_mul(1 << self.backoff.min(16)).min(MAX_RTO)
     }
 
     fn window(&self) -> u64 {
@@ -303,11 +262,8 @@ impl Sender {
 
     fn restart_after_idle(&mut self, now: Duration) {
         let Some(last) = self.last_send else { return };
-        if !self.config.slow_start_after_idle {
-            return;
-        }
         let rto = self.rto();
-        let restart = (self.config.initial_window as f64).min(self.cwnd);
+        let restart = (INITIAL_WINDOW as f64).min(self.cwnd);
         let mut idle = now.saturating_sub(last);
         if idle <= rto {
             return;
@@ -331,11 +287,7 @@ impl Sender {
             && self.backoff == 0
             && let Some(srtt) = self.srtt
         {
-            let extra = if self.in_flight == 1 {
-                ms(self.config.min_rto_ms)
-            } else {
-                ms(2)
-            };
+            let extra = if self.in_flight == 1 { MIN_RTO } else { ms(2) };
             let pto = (2 * srtt + extra).min(self.rto());
             self.timer = Some((now + pto, Timer::Probe));
             return;
@@ -353,12 +305,8 @@ impl Sender {
             let seq = self.una;
             self.una += 1;
             self.acked = segment.end;
-            match segment.state {
-                State::InFlight => self.in_flight -= 1,
-                State::Lost => {
-                    self.lost.remove(&seq);
-                }
-                State::Sacked => continue,
+            if !self.newly_delivered(seq, segment.state) {
+                continue;
             }
             delivered.push((segment.xmit, segment.sent, segment.retransmitted));
         }
@@ -366,14 +314,11 @@ impl Sender {
             if seq < self.una || seq >= self.next {
                 continue;
             }
-            let segment = &mut self.segments[(seq - self.una) as usize];
-            match segment.state {
-                State::InFlight => self.in_flight -= 1,
-                State::Lost => {
-                    self.lost.remove(&seq);
-                }
-                State::Sacked => continue,
+            let i = (seq - self.una) as usize;
+            if !self.newly_delivered(seq, self.segments[i].state) {
+                continue;
             }
+            let segment = &mut self.segments[i];
             segment.state = State::Sacked;
             delivered.push((segment.xmit, segment.sent, segment.retransmitted));
         }
@@ -410,6 +355,26 @@ impl Sender {
         }
     }
 
+    /// Take segment `seq`, in `state`, out of the segments in flight or lost; whether it had not
+    /// been delivered before.
+    fn newly_delivered(&mut self, seq: u64, state: State) -> bool {
+        match state {
+            State::InFlight => self.in_flight -= 1,
+            State::Lost => {
+                self.lost.remove(&seq);
+            }
+            State::Sacked => return false,
+        }
+        true
+    }
+
+    /// Mark the `i`th segment in flight as lost.
+    fn mark_lost(&mut self, i: usize) {
+        self.segments[i].state = State::Lost;
+        self.in_flight -= 1;
+        self.lost.insert(self.una + i as u64);
+    }
+
     fn measure(&mut self, rtt: Duration) {
         match self.srtt {
             None => {
@@ -433,12 +398,12 @@ impl Sender {
     }
 
     fn grow(&mut self, now: Duration, acked: f64) {
-        let max = self.config.max_window as f64;
+        let max = MAX_WINDOW as f64;
         if self.cwnd < self.ssthresh {
             self.cwnd = (self.cwnd + acked).min(max);
             return;
         }
-        let (c, beta) = (self.config.cubic_c, self.config.beta);
+        let (c, beta) = (CUBIC_C, BETA);
         let epoch = *self.epoch.get_or_insert_with(|| {
             if self.w_max <= self.cwnd {
                 self.k = 0.0;
@@ -468,15 +433,14 @@ impl Sender {
         self.reorder = None;
         let window = self.min_rtt.unwrap_or_default() / 4;
         let mut newly = false;
-        for (i, segment) in self.segments.iter_mut().enumerate() {
+        for i in 0..self.segments.len() {
+            let segment = &self.segments[i];
             if segment.state != State::InFlight || segment.xmit >= self.rack_xmit {
                 continue;
             }
             let due = segment.sent + self.rack_rtt + window;
             if self.rack_xmit - segment.xmit >= 3 || now >= due {
-                segment.state = State::Lost;
-                self.in_flight -= 1;
-                self.lost.insert(self.una + i as u64);
+                self.mark_lost(i);
                 newly = true;
             } else {
                 self.reorder = Some(self.reorder.map_or(due, |r| r.min(due)));
@@ -493,7 +457,7 @@ impl Sender {
         }
         if !(timeout && self.backoff > 1) {
             self.w_max = self.cwnd;
-            self.ssthresh = (self.cwnd * self.config.beta).max(2.0);
+            self.ssthresh = (self.cwnd * BETA).max(2.0);
         }
         self.cwnd = if timeout { 1.0 } else { self.ssthresh };
         self.recovery = Some(self.next);
@@ -502,10 +466,11 @@ impl Sender {
 
     /// When the sender next needs [`Self::on_deadline`].
     pub fn deadline(&self) -> Option<Duration> {
-        match (self.timer.map(|(t, _)| t), self.reorder) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        self.timer
+            .map(|(t, _)| t)
+            .into_iter()
+            .chain(self.reorder)
+            .min()
     }
 
     pub fn on_deadline(&mut self, now: Duration) {
@@ -537,20 +502,16 @@ impl Sender {
                 .iter()
                 .rposition(|s| s.state == State::InFlight)
         {
-            self.segments[i].state = State::Lost;
-            self.in_flight -= 1;
-            self.lost.insert(self.una + i as u64);
+            self.mark_lost(i);
         }
         self.timer = Some((now + self.rto(), Timer::Retransmit));
     }
 
     fn timeout(&mut self, now: Duration) {
         self.backoff += 1;
-        for (i, segment) in self.segments.iter_mut().enumerate() {
-            if segment.state == State::InFlight {
-                segment.state = State::Lost;
-                self.in_flight -= 1;
-                self.lost.insert(self.una + i as u64);
+        for i in 0..self.segments.len() {
+            if self.segments[i].state == State::InFlight {
+                self.mark_lost(i);
             }
         }
         self.congestion(true);
@@ -587,21 +548,18 @@ impl Receiver {
 }
 
 enum Event {
-    /// Segments `(seq, end, bytes)` reach the receiver's downlink, in order; each that finds
-    /// its buffer full is dropped.
-    Arrive(Vec<(u64, u64, u64)>),
+    /// Segments reach the receiver's downlink, in order; each that finds its buffer full is
+    /// dropped.
+    Arrive(Vec<Transmission>),
     /// The downlink has received them.
     Received(Vec<(u64, u64)>),
     /// An acknowledgement reaches the sender.
     Ack(u64, Vec<u64>),
 }
 
-/// A TCP-like link (see the module documentation): messages of `size` bytes each are written
-/// to the stream, which leaves through the sender's `uplink` segment by segment, and reaches
-/// the receiver's `downlink` after `link`'s latency; a segment that finds the downlink's buffer
-/// full is dropped. A message is delivered once the stream up to its end is in order.
+/// A TCP-like link (see the module documentation) that carries messages of `size` bytes from
+/// `uplink` to `downlink`, each delivered once the stream up to its end is in order.
 pub(crate) fn channel<T: Send + 'static + Debug>(
-    config: TcpConfig,
     link: LinkLatency,
     uplink: Arc<Uplink>,
     downlink: Arc<Uplink>,
@@ -613,7 +571,7 @@ pub(crate) fn channel<T: Send + 'static + Debug>(
     SimulatorContext::spawn(async move {
         // A segment fills a packet with the uplink's length frame.
         let mss = uplink.packet_payload() - LENGTH_FRAME;
-        let mut tcp = Sender::new(config.clone(), mss);
+        let mut tcp = Sender::new(mss);
         let mut peer = Receiver::default();
         let mut messages: VecDeque<(u64, T)> = VecDeque::new();
         let mut events: BTreeMap<(Duration, u64), Event> = BTreeMap::new();
@@ -639,35 +597,33 @@ pub(crate) fn channel<T: Send + 'static + Debug>(
                 }
                 if !burst.is_empty() {
                     let mut due = departure + SimulatorContext::with_rng(|rng| link.sample(rng));
-                    let mut lost = vec![false; burst.len()];
-                    if let Some(loss) = &loss {
-                        due += SimulatorContext::with_rng(|rng| loss.delay(now, rng));
-                        lost = SimulatorContext::with_rng(|rng| {
-                            loss.lost(now, burst.len() as u64, rng)
-                        });
-                    }
+                    let lost = match &loss {
+                        None => vec![false; burst.len()],
+                        Some(loss) => {
+                            due += SimulatorContext::with_rng(|rng| loss.delay(now, rng));
+                            SimulatorContext::with_rng(|rng| {
+                                loss.lost(now, burst.len() as u64, rng)
+                            })
+                        }
+                    };
                     due = due.max(data_due);
                     data_due = due;
-                    let arriving: Vec<_> = burst
-                        .iter()
-                        .zip(&lost)
-                        .filter(|(_, lost)| !**lost)
-                        .map(|(t, _)| t)
-                        .collect();
+                    let arriving = kept(burst, &lost);
                     if !arriving.is_empty() {
-                        let segments = arriving.iter().map(|t| (t.seq, t.end, t.bytes)).collect();
                         order += 1;
-                        events.insert((due, order), Event::Arrive(segments));
+                        events.insert((due, order), Event::Arrive(arriving));
                     }
                 }
             }
             if !open && events.is_empty() && tcp.idle() && messages.is_empty() {
                 return;
             }
-            let next = match (events.first_key_value().map(|(k, _)| k.0), tcp.deadline()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let next = events
+                .first_key_value()
+                .map(|(k, _)| k.0)
+                .into_iter()
+                .chain(tcp.deadline())
+                .min();
             if timer.as_ref().map(|(_, at)| *at) != next {
                 timer = next.map(|at| (Sleep::new(at.saturating_sub(now)), at));
             }
@@ -686,16 +642,17 @@ pub(crate) fn channel<T: Send + 'static + Debug>(
                         match entry.remove() {
                             Event::Arrive(segments) => {
                                 let mut done = now;
-                                let mut kept = Vec::new();
-                                for (seq, end, bytes) in segments {
-                                    if let Some(at) = downlink.receive(now, bytes, true) {
+                                let mut received = Vec::new();
+                                for t in segments {
+                                    if let Some(at) = downlink.receive(now, t.bytes, true) {
                                         done = at;
-                                        kept.push((seq, end));
+                                        received.push((t.seq, t.end));
                                     }
                                 }
-                                if !kept.is_empty() {
+                                if !received.is_empty() {
                                     order += 1;
-                                    events.insert((done.max(now), order), Event::Received(kept));
+                                    let event = Event::Received(received);
+                                    events.insert((done.max(now), order), event);
                                 }
                             }
                             Event::Received(segments) => {
@@ -729,7 +686,7 @@ pub(crate) fn channel<T: Send + 'static + Debug>(
                     drain = None;
                 }
                 message = buf_receiver.recv(),
-                    if open && tcp.buffered() < config.send_buffer_bytes =>
+                    if open && tcp.buffered() < SEND_BUFFER_BYTES =>
                 {
                     match message {
                         None => open = false,
@@ -753,23 +710,16 @@ mod tests {
     use dag::context::Ctx;
     use rand::{SeedableRng, rngs::StdRng};
 
-    use super::{Receiver, Sender, TcpConfig};
+    use super::{Receiver, Sender, ms};
     use crate::{
-        context::SimulatorContext,
-        executor::SimulatorExecutor,
-        latency::LinkLatency,
-        loss::{LinkLoss, Loss, LossConfig},
-        uplink::Uplink,
+        context::SimulatorContext, executor::SimulatorExecutor, latency::LinkLatency,
+        loss::LinkLoss, uplink::Uplink,
     };
 
     const MSS: u64 = 1000;
 
-    fn ms(x: u64) -> Duration {
-        Duration::from_millis(x)
-    }
-
     fn sender() -> Sender {
-        Sender::new(TcpConfig::default(), MSS)
+        Sender::new(MSS)
     }
 
     fn send_all(tcp: &mut Sender, now: Duration) -> Vec<u64> {
@@ -866,18 +816,30 @@ mod tests {
         LinkLatency::new(latency, Duration::ZERO..Duration::ZERO)
     }
 
+    /// A link of `latency` with unlimited uplink and downlink, dropping each packet with
+    /// probability `loss` if set.
+    fn channel(
+        loss: Option<f64>,
+        latency: Duration,
+        size: fn(&u64) -> u64,
+    ) -> (
+        tokio::sync::mpsc::Sender<u64>,
+        tokio::sync::mpsc::Receiver<u64>,
+    ) {
+        let unlimited = || Arc::new(Uplink::new(None));
+        super::channel(
+            constant(latency),
+            unlimited(),
+            unlimited(),
+            loss.map(LinkLoss::test),
+            size,
+        )
+    }
+
     #[test]
     fn a_large_message_takes_the_round_trips_of_slow_start() {
         run(async {
-            let unlimited = || Arc::new(Uplink::new(None));
-            let (sender, mut receiver) = super::channel(
-                TcpConfig::default(),
-                constant(ms(50)),
-                unlimited(),
-                unlimited(),
-                None,
-                |_: &u64| 100_000,
-            );
+            let (sender, mut receiver) = channel(None, ms(50), |_| 100_000);
             sender.send(0u64).await.unwrap();
             receiver.recv().await.unwrap();
             // 73 segments of 1376 B: windows of 10, 20 and 40, then the last 3: three round
@@ -887,34 +849,10 @@ mod tests {
         });
     }
 
-    fn lossy_channel(
-        loss: f64,
-        latency: Duration,
-        size: fn(&u64) -> u64,
-    ) -> (
-        tokio::sync::mpsc::Sender<u64>,
-        tokio::sync::mpsc::Receiver<u64>,
-    ) {
-        let unlimited = || Arc::new(Uplink::new(None));
-        let loss = LinkLoss {
-            loss: Arc::new(Loss::new(LossConfig::new(loss), 2)),
-            from: 0,
-            to: 1,
-        };
-        super::channel(
-            TcpConfig::default(),
-            constant(latency),
-            unlimited(),
-            unlimited(),
-            Some(loss),
-            size,
-        )
-    }
-
     #[test]
     fn a_lossy_link_delivers_everything_in_order() {
         run(async {
-            let (sender, mut receiver) = lossy_channel(0.01, ms(5), |_| 5_000);
+            let (sender, mut receiver) = channel(Some(0.01), ms(5), |_| 5_000);
             SimulatorContext::spawn(async move {
                 for message in 0..300u64 {
                     sender.send(message).await.unwrap();
@@ -937,7 +875,7 @@ mod tests {
         run(async {
             // A saturated sender at 10% loss and a 40 ms RTT: the Mathis estimate is
             // 1.22 / (RTT sqrt(p)), about 96 segments per second, less with timeouts.
-            let (sender, mut receiver) = lossy_channel(0.1, ms(20), |_| 100_000);
+            let (sender, mut receiver) = channel(Some(0.1), ms(20), |_| 100_000);
             SimulatorContext::spawn(async move {
                 for message in 0..20u64 {
                     sender.send(message).await.unwrap();

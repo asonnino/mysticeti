@@ -10,11 +10,7 @@ use std::{sync::Mutex, time::Duration};
 use serde::{Deserialize, Serialize};
 
 /// Bytes of the length frame in front of each message on the wire.
-const LENGTH_FRAME: u64 = 4;
-
-/// A downlink has the fields of an uplink; its buffer is the bytes it queues before it drops
-/// datagrams (lossy links) or delays them (reliable links never drop).
-pub type DownlinkConfig = UplinkConfig;
+pub(crate) const LENGTH_FRAME: u64 = 4;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct UplinkConfig {
@@ -104,11 +100,7 @@ impl Uplink {
     /// The packets a message encoded in `message_bytes` takes; with no config, the default
     /// packet payload.
     pub fn packets(&self, message_bytes: u64) -> u64 {
-        let payload = self
-            .config
-            .as_ref()
-            .map_or(defaults::packet_payload(), |config| config.packet_payload);
-        (message_bytes + LENGTH_FRAME).div_ceil(payload)
+        (message_bytes + LENGTH_FRAME).div_ceil(self.packet_payload())
     }
 
     /// The largest payload of one packet.

@@ -89,12 +89,9 @@ pub enum Design {
     /// not yet referenced; a replica admits a block once it holds its whole causal history.
     #[default]
     Stock,
-    /// The K-partial designs (`SValid`): a block references its author's latest block first,
-    /// and blocks of other authors only one round below, at most one each; it is dense (a
-    /// quorum one round below) or, when `sparse`, may be sparse (its author's block one round
-    /// below and leader blocks there). A replica admits a block once it holds the windows to
-    /// `depth` of its references, and a committed leader outputs its available sub-DAG to
-    /// `output` rounds below it (`depth` when unset).
+    /// The K-partial designs (`SValid`), dense or, when `sparse`, also sparse: a replica admits a
+    /// block once it holds the windows to `depth` of its references. A committed leader outputs
+    /// its available sub-DAG to `output` rounds below it (`depth` when unset).
     Kpartial {
         depth: u64,
         sparse: bool,
@@ -117,10 +114,9 @@ pub enum BuildRule {
     /// Once it holds the leader blocks of round r from every connected leader.
     #[default]
     Stock,
-    /// Decision D6: at once when f + 1 other authors hold blocks of round r + 1; otherwise once
-    /// it holds the leader block of round r of every connected leader that has not moved past
-    /// r without one, and, for every leader block of round r − 1 it holds of a slot not yet
-    /// decided, votes for it from a quorum of round r.
+    /// At once when f + 1 other authors hold blocks of round r + 1. Otherwise once it holds the
+    /// leader blocks of round r of the connected leaders that have not passed r without one, and
+    /// votes from a quorum of round r for each undecided leader block of round r − 1 it holds.
     Reactive,
 }
 
@@ -132,33 +128,29 @@ impl BuildRule {
 
 /// How blocks travel between replicas.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
 pub struct SyncParameters {
     /// Stream a subscriber all of the replica's own blocks it lacks, batch after batch, rather
     /// than one batch for each block the replica builds; a peer that catches up then receives
     /// history as fast as the links carry it, not about one batch a round.
-    #[serde(default)]
     pub stream_backlog: bool,
     /// Pull missing blocks from the authors of the blocks waiting for them (see
     /// [`PullParameters`]); without it, the stock fetcher asks a random peer for blocks missing
     /// for 15 s.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pull: Option<PullParameters>,
     /// Resend a subscription to a peer from which nothing has arrived for this many ms: on lossy
     /// links the first may be lost.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub resubscribe_ms: Option<u64>,
     /// Send coded symbols over the fragments of recent rounds (see [`Coding`]); none when unset.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub coding: Option<Coding>,
 }
 
-/// Coded symbols (see [`crate::sync::coding`]). A replica sends a batch of symbols at each
-/// trigger ([`CodingTrigger`]; by default on building round r over the `span` rounds below it,
-/// and on first holding whole blocks of round r from `f + 1` other authors over round r), over
-/// the blocks it holds whole of those rounds and those of older rounds first held since its last
-/// batch (less `recent_ms`); as many as the 99.9th percentile of the fragments lost at `loss`
-/// plus `margin`, spread over its peers in turn. A replica that has sent none for `idle_ms` sends a batch over the rounds
-/// above its quorum round.
+/// Coded symbols (see [`crate::sync::coding`]): at each [`CodingTrigger`] a replica sends, over
+/// the blocks it holds whole of the trigger's rounds, the 99.9th percentile of the fragments lost
+/// at `loss` plus `margin` symbols, spread over its peers in turn.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Coding {
@@ -168,7 +160,11 @@ pub struct Coding {
     pub trigger: CodingTrigger,
     pub span: u64,
     pub margin: u64,
+    /// A batch also covers the blocks of older rounds first held since the last batch, less this
+    /// long.
     pub recent_ms: u64,
+    /// A replica that has sent no batch for this long sends one over the rounds above its quorum
+    /// round.
     pub idle_ms: u64,
     /// Symbols are kept for this many rounds below the highest received.
     pub keep_rounds: u64,
@@ -184,12 +180,9 @@ pub struct Coding {
     pub adaptive: Option<AdaptiveCoding>,
 }
 
-/// Adaptive coding (see [`crate::sync::loss`]). A replica estimates the loss on its incoming
-/// links from the fragments missing from the pushes it receives, and reports the estimate and
-/// its margin in its blocks and symbols; a sender gives each receiver its share of
-/// `(q999(p · F) + m) / (1 − p)` symbols for a batch over F fragments, from the receiver's
-/// report (p, m), with its own estimate as a floor on p. A receiver raises its margin after a
-/// quorum round in which a block that symbols covered was pulled, and lowers it slowly otherwise.
+/// Adaptive coding (see [`crate::sync::loss`]): each receiver reports its estimated loss p and
+/// margin m, and a sender gives it its share of `(q999(p · F) + m) / (1 − p)` symbols for a batch
+/// over F fragments.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AdaptiveCoding {
@@ -208,9 +201,7 @@ pub struct AdaptiveCoding {
     /// The highest loss a budget plans for: more symbols do not repair an outage.
     pub loss_cap: f64,
     /// The margin is multiplied by `margin_up` after a quorum round with a miss, and lowered by
-    /// `margin_down` after one without, within `margin_min..=margin_max`. The floor is above the
-    /// Python simulator's 1: with f crashed every live block is needed, and with so few symbols
-    /// a block lost often waits for a later batch, which no pull reveals as a miss.
+    /// `margin_down` after one without, within `margin_min..=margin_max`.
     pub margin_up: f64,
     pub margin_down: f64,
     pub margin_min: f64,
@@ -276,62 +267,40 @@ impl Default for Coding {
 
 /// When and whom a replica asks for the blocks it lacks.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
 pub struct PullParameters {
     /// A missing block is requested this long after it is first found missing, and at once when
     /// the replica is behind.
-    #[serde(default = "pull_defaults::timer_ms")]
     pub timer_ms: u64,
     /// The interval between two requests for one block before any backoff; `timer_ms` when
     /// unset.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_ms: Option<u64>,
     /// After this many requests for one block, the interval between them doubles each time.
-    #[serde(default = "pull_defaults::backoff_after")]
     pub backoff_after: u32,
     /// The longest interval between two requests for one block.
-    #[serde(default = "pull_defaults::retry_cap_ms")]
     pub retry_cap_ms: u64,
     /// Stop pulling a block more than this many rounds below the lowest undecided leader; never
-    /// when unset. Only K-partial admission may stop: a dense replica must admit a block's whole
-    /// history.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// when unset. Only K-partial admission may stop.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub depth: Option<u64>,
     /// How often the puller looks for missing blocks.
-    #[serde(default = "pull_defaults::tick_ms")]
     pub tick_ms: u64,
-    /// Retry after a timeout from the measured response times, and keep at most a window of
-    /// references in flight (see [`AdaptivePull`]); without it, retries follow `timer_ms`,
-    /// `backoff_after` and `retry_cap_ms`, and nothing bounds the references in flight.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Retry timeouts from the measured response times and a window of references in flight (see
+    /// [`AdaptivePull`]); without it, retries follow `timer_ms`, `backoff_after` and `retry_cap_ms`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub adaptive: Option<AdaptivePull>,
-    /// Blocks carry the bitmap of their window, to the depth K of the K-partial design (to
-    /// `stock_bitmap_depth` under the stock design), `K + 2` rows (see [`crate::window`]); a
-    /// replica holding a block asks for the window's blocks it lacks in one request.
-    #[serde(default)]
+    /// Blocks carry the bitmap of their window (see [`crate::window`]), to the depth K of the
+    /// K-partial design or [`STOCK_BITMAP_DEPTH`] under the stock design.
     pub bitmap: bool,
-    /// The depth of the window bitmap under the stock design, whose admission has no K.
-    #[serde(default = "pull_defaults::stock_bitmap_depth")]
-    pub stock_bitmap_depth: u64,
 }
 
-impl PullParameters {
-    /// The depth of the window bitmap blocks carry under `design`, if they carry one.
-    pub fn bitmap_depth(&self, design: Design) -> Option<u64> {
-        self.bitmap.then_some(match design {
-            Design::Kpartial { depth, .. } => depth,
-            Design::Stock => self.stock_bitmap_depth,
-        })
-    }
-}
+/// The depth of the window bitmap under the stock design, whose admission has no K.
+pub const STOCK_BITMAP_DEPTH: u64 = 6;
 
-/// The congestion control of the pull. The retry timeout is the smoothed response time of
-/// blocks requested once plus `deviations` mean deviations (four in TCP's), doubled for each
-/// further request after the first `backoff_after` of [`PullParameters`].
-/// The window of references in flight follows the queueing delay, not the timeouts (which loss
-/// alone causes). Every block carries its send time; its one-way delay above the least from its
-/// sender over the last `base_window_ms` is queueing. Once per response time, if the mean
-/// queueing delay of the blocks that arrived exceeds `queue_target_ms`, the window shrinks by
-/// `decrease`; otherwise it doubles until it first shrinks, and grows by `initial_window` after.
+/// The congestion control of the pull: a retry timeout from the smoothed response time, and a
+/// window of references in flight that shrinks by `decrease` when the queueing delay exceeds
+/// `queue_target_ms` and grows otherwise.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AdaptivePull {
@@ -368,45 +337,30 @@ impl Default for AdaptivePull {
     }
 }
 
-pub mod pull_defaults {
-    pub fn timer_ms() -> u64 {
-        500
-    }
-
-    pub fn stock_bitmap_depth() -> u64 {
-        6
-    }
-
-    pub fn backoff_after() -> u32 {
-        3
-    }
-
-    pub fn retry_cap_ms() -> u64 {
-        2000
-    }
-
-    pub fn tick_ms() -> u64 {
-        10
-    }
-}
-
 impl Default for PullParameters {
     fn default() -> Self {
         Self {
-            timer_ms: pull_defaults::timer_ms(),
+            timer_ms: 500,
             retry_ms: None,
-            backoff_after: pull_defaults::backoff_after(),
-            retry_cap_ms: pull_defaults::retry_cap_ms(),
+            backoff_after: 3,
+            retry_cap_ms: 2000,
             depth: None,
-            tick_ms: pull_defaults::tick_ms(),
+            tick_ms: 10,
             adaptive: None,
             bitmap: false,
-            stock_bitmap_depth: pull_defaults::stock_bitmap_depth(),
         }
     }
 }
 
 impl PullParameters {
+    /// The depth of the window bitmap blocks carry under `design`, if they carry one.
+    pub fn bitmap_depth(&self, design: Design) -> Option<u64> {
+        self.bitmap.then_some(match design {
+            Design::Kpartial { depth, .. } => depth,
+            Design::Stock => STOCK_BITMAP_DEPTH,
+        })
+    }
+
     /// The wait after the `tries`-th request for a block before the next.
     pub fn retry_after(&self, tries: u32) -> Duration {
         let base = self.retry_ms.unwrap_or(self.timer_ms);

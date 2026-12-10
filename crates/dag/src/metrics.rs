@@ -106,10 +106,7 @@ impl Metrics {
 
     /// Count `message`, sent for `kind`, and its bytes: its encoding and a 4 B length frame.
     pub fn observe_message_sent(&self, kind: MessageKind, message: &NetworkMessage) {
-        let index = MessageKind::ALL
-            .iter()
-            .position(|k| *k == kind)
-            .expect("every kind is listed");
+        let index = kind as usize;
         // Symbols by their wire size: a virtual payload is not computed to be counted.
         let bytes = match message {
             NetworkMessage::Symbols(symbols, _) => {

@@ -1,13 +1,9 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The commit rule on a K-partial DAG (`lean-dag`, `docs/kpartial-sparse.md` §4–§5, `sRule` read
-//! on what a node holds, `NodeDecided`). A vote is a reference one round above; the certificates
-//! of a leader block are its votes one round above (two-round row) or its claimers two rounds
-//! above (three-round row). The indirect rule links a candidate by certificates in the available
-//! sub-DAG below the anchor, read on the blocks the node holds (`AvailIn`), once that sub-DAG is
-//! fetched down to the round of the certificates (`FetchedIn`); otherwise the slot stays
-//! undecided. The available sub-DAG is `dag::kpartial::available`.
+//! The commit rule on a K-partial DAG (`lean-dag`, `docs/kpartial-sparse.md` §4–§5): the indirect
+//! rule links a candidate by certificates in the available sub-DAG below the anchor, and leaves
+//! the slot undecided until that sub-DAG is held down to the round of the certificates.
 
 use dag::{
     authority::Authority,
@@ -20,6 +16,11 @@ use dag::{
 
 use crate::base::BaseCommitter;
 
+/// Whether `block` votes for `leader_block`: it references it one round above.
+pub(crate) fn sparse_votes(block: &Block, leader_block: &BlockReference) -> bool {
+    block.round() == leader_block.round + 1 && block.includes().contains(leader_block)
+}
+
 impl BaseCommitter {
     /// The round of the certificates of a leader block of `leader_round`.
     fn certificate_round(&self, leader_round: RoundNumber) -> RoundNumber {
@@ -30,21 +31,19 @@ impl BaseCommitter {
         }
     }
 
-    /// Whether `block` certifies `leader_block` at `leader_round`: a vote one round above it
-    /// (two-round row), or a claim for it two rounds above it (three-round row).
-    pub(crate) fn sparse_certifies(&self, block: &Block, leader_block: &BlockReference) -> bool {
+    /// Whether `block` certifies `leader_block`: a vote for it (two-round row), or a claim for it
+    /// two rounds above it (three-round row).
+    fn sparse_certifies(&self, block: &Block, leader_block: &BlockReference) -> bool {
         if self.wave.merged_certificates() {
-            block.round() == leader_block.round + 1 && block.includes().contains(leader_block)
+            sparse_votes(block, leader_block)
         } else {
             block.round() == leader_block.round + 2 && block.claims().contains(leader_block)
         }
     }
 
-    /// Decide the slot of `leader` at `leader_round` from the committed `anchor` by the link of
-    /// the K-partial rule (`NodeDecided.indirectCommit`, `indirectSkip`): commit the least
-    /// candidate certified by `anchor_link_size` authors in the available sub-DAG below the
-    /// anchor, skip when none is, and stay undecided until that sub-DAG is fetched down to the
-    /// round of the certificates.
+    /// Decide the slot of `leader` at `leader_round` from the committed `anchor`: commit the
+    /// least candidate certified by `anchor_link_size` authors in the available sub-DAG below
+    /// the anchor, else skip; undecided until that sub-DAG is held.
     pub(crate) fn sparse_decide_from_anchor(
         &self,
         anchor: &Data<Block>,
@@ -77,20 +76,18 @@ impl BaseCommitter {
             .filter(|reference| reference.round == rho)
             .filter_map(|reference| self.block_reader.get_block(*reference))
             .collect();
-        for candidate in candidates {
-            let mut link = StakeAggregator::new(self.anchor_link_size);
-            if certificates.iter().any(|certificate| {
-                self.sparse_certifies(certificate, candidate.reference())
-                    && link.add(certificate.author(), &self.committee)
-            }) {
-                let status =
-                    LeaderStatus::IndirectCommit(candidate, IndirectCommitPath::Certificate);
-                self.sparse_decided.borrow_mut().insert(key, status.clone());
-                return status;
-            }
-        }
+        let status = candidates
+            .into_iter()
+            .find(|candidate| {
+                let mut link = StakeAggregator::new(self.anchor_link_size);
+                certificates.iter().any(|certificate| {
+                    self.sparse_certifies(certificate, candidate.reference())
+                        && link.add(certificate.author(), &self.committee)
+                })
+            })
+            .map(|block| LeaderStatus::IndirectCommit(block, IndirectCommitPath::Certificate))
+            .unwrap_or(LeaderStatus::IndirectSkip(leader, leader_round));
         // Decided on what the node holds, the slot stays decided (`Node.Sound`).
-        let status = LeaderStatus::IndirectSkip(leader, leader_round);
         self.sparse_decided.borrow_mut().insert(key, status.clone());
         status
     }
@@ -213,9 +210,7 @@ mod tests {
         let committer =
             BaseCommitter::new_for_test(&committee, storage.block_reader().clone(), 2, 0);
         let anchor = block_at(&storage, 1, 5);
-        // At depth 2 the anchor's window (rounds 3 to 5) holds the hole. (A window reaching
-        // genesis is read without the check: K-partial admission there admits a block only
-        // after its references, so an admitted anchor holds its history.)
+        // At depth 2 the anchor's window (rounds 3 to 5) holds the hole.
         assert!(matches!(
             committer.sparse_decide_from_anchor(&anchor, Authority::new(3), 3, 2, VALIDITY),
             LeaderStatus::Undecided(..)

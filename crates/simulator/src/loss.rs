@@ -1,19 +1,27 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Packet loss, and the delay schedules of a choppy network. With a loss config, links carry
-//! datagrams: each packet of a message is dropped with the probability its route has at the
-//! time, a message arrives only if all its packets do, and messages arrive in the order of their
-//! own delivery times rather than in the order sent.
-//!
-//! A packet from `a` to `b` survives every source of loss independently: the loss of every link,
-//! `a`'s loss as a sender and `b`'s as a receiver ([`NodeLoss`]), and the bursts of `a`'s and
-//! `b`'s access links ([`Bursts`]).
+//! Packet loss and extra delay. A packet from `a` to `b` survives each source of loss
+//! independently: the loss of every link, `a`'s as a sender and `b`'s as a receiver
+//! ([`NodeLoss`]), and the bursts of `a`'s and `b`'s access links ([`Bursts`]).
 
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+
+/// The items whose entry in `lost` is false.
+pub(crate) fn kept<T>(items: impl IntoIterator<Item = T>, lost: &[bool]) -> Vec<T> {
+    items
+        .into_iter()
+        .zip(lost)
+        .filter(|(_, lost)| !**lost)
+        .map(|(item, _)| item)
+        .collect()
+}
 
 /// A draw from the exponential distribution of mean `mean`.
 fn exponential(mean: f64, rng: &mut impl Rng) -> f64 {
@@ -53,28 +61,14 @@ pub struct NodeLoss {
     pub until_secs: Option<f64>,
 }
 
-/// Gilbert–Elliott bursts: each channel alternates between a good state and a bad one, in which
-/// it drops each packet it carries with probability `bad_loss`; the times in each state are
-/// exponential with the given means.
+/// Gilbert–Elliott bursts: each node's access link, which carries every packet to or from the
+/// node, alternates between a good state and a bad one, in which it drops each packet with
+/// probability `bad_loss`; the times in each state are exponential with the given means.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Bursts {
     pub good_secs: f64,
     pub bad_secs: f64,
     pub bad_loss: f64,
-    #[serde(default)]
-    pub scope: BurstScope,
-}
-
-/// The channels that burst.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum BurstScope {
-    /// Each node's access link, which carries every packet to or from the node: all its links
-    /// lose packets together.
-    #[default]
-    Node,
-    /// Each direction of each link, apart from the others.
-    Link,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -194,24 +188,22 @@ impl LossConfig {
     }
 }
 
-/// The loss of one run: its config, and the state of every bursting channel.
+/// The loss of one run: its config, and the burst state of every node's access link.
 pub struct Loss {
     config: LossConfig,
-    nodes: usize,
-    /// For each channel, whether it is in the bad state, and until when.
+    /// For each node's access link, whether it is in the bad state, and until when.
     channels: Mutex<Vec<(bool, Duration)>>,
 }
 
 impl Loss {
     pub fn new(config: LossConfig, committee_size: usize) -> Self {
-        let channels = match config.bursts.as_ref().map(|b| b.scope) {
-            Some(BurstScope::Node) => committee_size,
-            Some(BurstScope::Link) => committee_size * committee_size,
-            None => 0,
+        let channels = if config.bursts.is_some() {
+            committee_size
+        } else {
+            0
         };
         Self {
             config,
-            nodes: committee_size,
             channels: Mutex::new(vec![(false, Duration::ZERO); channels]),
         }
     }
@@ -245,48 +237,13 @@ impl Loss {
             * (1.0 - config.node_at(from, true, time))
             * (1.0 - config.node_at(to, false, time));
         if let Some(bursts) = &config.bursts {
-            let channels = match bursts.scope {
-                BurstScope::Node => vec![from, to],
-                BurstScope::Link => vec![from * self.nodes + to],
-            };
-            for channel in channels {
+            for channel in [from, to] {
                 if self.bad(channel, time, rng) {
                     survives *= 1.0 - bursts.bad_loss;
                 }
             }
         }
         1.0 - survives
-    }
-
-    /// Whether a message of `packets` packets from `from` to `to`, sent at `time`, is lost:
-    /// whether any of its packets is dropped.
-    pub fn drops(
-        &self,
-        from: usize,
-        to: usize,
-        time: Duration,
-        packets: u64,
-        rng: &mut impl Rng,
-    ) -> bool {
-        let p = self.at(from, to, time, rng);
-        p > 0.0 && (0..packets).any(|_| rng.gen_bool(p.min(1.0)))
-    }
-
-    /// Which of the `packets` packets of a message from `from` to `to`, sent at `time`, are
-    /// dropped, each independently.
-    pub fn lost(
-        &self,
-        from: usize,
-        to: usize,
-        time: Duration,
-        packets: u64,
-        rng: &mut impl Rng,
-    ) -> Vec<bool> {
-        let p = self.at(from, to, time, rng);
-        if p <= 0.0 {
-            return vec![false; packets as usize];
-        }
-        (0..packets).map(|_| rng.gen_bool(p.min(1.0))).collect()
     }
 
     /// The further delay of a message sent at `time`.
@@ -302,18 +259,37 @@ impl Loss {
 /// The loss of one direction of one link: the run's loss, and the link's ends.
 #[derive(Clone)]
 pub struct LinkLoss {
-    pub loss: std::sync::Arc<Loss>,
+    pub loss: Arc<Loss>,
     pub from: usize,
     pub to: usize,
 }
 
 impl LinkLoss {
-    pub fn drops(&self, time: Duration, packets: u64, rng: &mut impl Rng) -> bool {
-        self.loss.drops(self.from, self.to, time, packets, rng)
+    /// The `0 -> 1` direction of a link that drops each packet with probability `packet_loss`.
+    #[cfg(test)]
+    pub fn test(packet_loss: f64) -> Self {
+        Self {
+            loss: Arc::new(Loss::new(LossConfig::new(packet_loss), 2)),
+            from: 0,
+            to: 1,
+        }
     }
 
+    /// Whether a message of `packets` packets sent at `time` is lost: whether any of its packets
+    /// is dropped.
+    pub fn drops(&self, time: Duration, packets: u64, rng: &mut impl Rng) -> bool {
+        let p = self.loss.at(self.from, self.to, time, rng);
+        p > 0.0 && (0..packets).any(|_| rng.gen_bool(p.min(1.0)))
+    }
+
+    /// Which of the `packets` packets of a message sent at `time` are dropped, each
+    /// independently.
     pub fn lost(&self, time: Duration, packets: u64, rng: &mut impl Rng) -> Vec<bool> {
-        self.loss.lost(self.from, self.to, time, packets, rng)
+        let p = self.loss.at(self.from, self.to, time, rng);
+        if p <= 0.0 {
+            return vec![false; packets as usize];
+        }
+        (0..packets).map(|_| rng.gen_bool(p.min(1.0))).collect()
     }
 
     pub fn delay(&self, time: Duration, rng: &mut impl Rng) -> Duration {
@@ -323,17 +299,26 @@ impl LinkLoss {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use rand::{SeedableRng, rngs::StdRng};
 
-    use super::{BurstScope, Bursts, DelayStep, Loss, LossConfig, LossStep, NodeLoss};
+    use super::{Bursts, DelayStep, LinkLoss, Loss, LossConfig, LossStep, NodeLoss};
 
-    fn rate(loss: &Loss, from: usize, to: usize, seconds: f64, trials: u32) -> f64 {
+    fn step(at_secs: f64, packet_loss: f64, ramp: bool) -> LossStep {
+        LossStep {
+            at_secs,
+            packet_loss,
+            ramp,
+        }
+    }
+
+    /// The share of `trials` messages of `packets` packets that `link` loses at `seconds`.
+    fn rate(link: &LinkLoss, seconds: f64, packets: u64, trials: u32) -> f64 {
         let mut rng = StdRng::seed_from_u64(7);
         let time = Duration::from_secs_f64(seconds);
         (0..trials)
-            .filter(|_| loss.drops(from, to, time, 1, &mut rng))
+            .filter(|_| link.drops(time, packets, &mut rng))
             .count() as f64
             / trials as f64
     }
@@ -341,23 +326,8 @@ mod tests {
     #[test]
     fn steps_set_the_loss_from_their_time() {
         let config = LossConfig {
-            packet_loss: 0.01,
-            ..LossConfig::new(0.0)
-        };
-        let config = LossConfig {
-            steps: vec![
-                LossStep {
-                    at_secs: 2.0,
-                    packet_loss: 0.05,
-                    ramp: false,
-                },
-                LossStep {
-                    at_secs: 4.0,
-                    packet_loss: 0.0,
-                    ramp: false,
-                },
-            ],
-            ..config
+            steps: vec![step(2.0, 0.05, false), step(4.0, 0.0, false)],
+            ..LossConfig::new(0.01)
         };
         assert!(config.validate().is_ok());
         assert_eq!(config.at(Duration::from_secs(1)), 0.01);
@@ -369,18 +339,7 @@ mod tests {
     #[test]
     fn a_ramp_moves_the_loss_along_a_line() {
         let config = LossConfig {
-            steps: vec![
-                LossStep {
-                    at_secs: 2.0,
-                    packet_loss: 0.1,
-                    ramp: true,
-                },
-                LossStep {
-                    at_secs: 4.0,
-                    packet_loss: 0.0,
-                    ramp: true,
-                },
-            ],
+            steps: vec![step(2.0, 0.1, true), step(4.0, 0.0, true)],
             ..LossConfig::new(0.0)
         };
         let at = |seconds| config.at(Duration::from_secs_f64(seconds));
@@ -392,53 +351,39 @@ mod tests {
     }
 
     #[test]
-    fn link_bursts_leave_the_other_links_of_a_node_alone() {
-        let bursts = |scope| LossConfig {
+    fn bursts_hit_the_links_of_a_node_together() {
+        let config = LossConfig {
             bursts: Some(Bursts {
                 good_secs: 0.5,
                 bad_secs: 0.5,
                 bad_loss: 1.0,
-                scope,
             }),
             ..LossConfig::new(0.0)
         };
         // Whether the links 0 -> 1 and 0 -> 2 are bad together, sampled every ms for 100 s.
-        let together = |scope| {
-            let loss = Loss::new(bursts(scope), 3);
-            let mut rng = StdRng::seed_from_u64(9);
-            (0..100_000)
-                .filter(|&i| {
-                    let time = Duration::from_millis(i);
-                    let a = loss.at(0, 1, time, &mut rng) > 0.0;
-                    let b = loss.at(0, 2, time, &mut rng) > 0.0;
-                    a == b
-                })
-                .count() as f64
-                / 100_000.0
-        };
-        // Through one access link (node 0's, and the receivers'), the two links are bad
-        // together more often than two links apart, which agree half the time.
-        assert!((together(BurstScope::Link) - 0.5).abs() < 0.1);
-        assert!(together(BurstScope::Node) > 0.6);
+        let loss = Loss::new(config, 3);
+        let mut rng = StdRng::seed_from_u64(9);
+        let together = (0..100_000)
+            .filter(|&i| {
+                let time = Duration::from_millis(i);
+                let a = loss.at(0, 1, time, &mut rng) > 0.0;
+                let b = loss.at(0, 2, time, &mut rng) > 0.0;
+                a == b
+            })
+            .count() as f64
+            / 100_000.0;
+        // Through node 0's access link, the two links agree more often than two independent
+        // links, which agree half the time.
+        assert!(together > 0.6);
     }
 
     #[test]
     fn a_message_is_lost_when_any_packet_is() {
-        let loss = Loss::new(LossConfig::new(0.1), 2);
-        let mut rng = StdRng::seed_from_u64(0);
-        let trials = 20_000;
-        let mut rate = |packets| {
-            (0..trials)
-                .filter(|_| loss.drops(0, 1, Duration::ZERO, packets, &mut rng))
-                .count() as f64
-                / trials as f64
-        };
+        let link = LinkLoss::test(0.1);
         // 1 − 0.9 = 0.1 for one packet; 1 − 0.9⁸ ≈ 0.57 for eight.
-        assert!((rate(1) - 0.1).abs() < 0.01);
-        assert!((rate(8) - 0.5695).abs() < 0.02);
-        let mut rng = StdRng::seed_from_u64(1);
-        let lossless = Loss::new(LossConfig::new(0.0), 2);
-        assert!(!lossless.drops(0, 1, Duration::ZERO, 100, &mut rng));
+        assert!((rate(&link, 0.0, 1, 20_000) - 0.1).abs() < 0.01);
+        assert!((rate(&link, 0.0, 8, 20_000) - 0.5695).abs() < 0.02);
+        assert_eq!(rate(&LinkLoss::test(0.0), 0.0, 100, 1000), 0.0);
     }
 
     #[test]
@@ -455,12 +400,17 @@ mod tests {
         };
         assert!(config.validate_for(2).is_ok());
         assert!(config.validate_for(1).is_err());
-        let loss = Loss::new(config, 3);
-        assert_eq!(rate(&loss, 1, 0, 1.0, 1000), 0.0);
-        assert!((rate(&loss, 1, 0, 3.0, 20_000) - 0.5).abs() < 0.02);
-        assert!((rate(&loss, 0, 1, 3.0, 20_000) - 0.2).abs() < 0.02);
-        assert_eq!(rate(&loss, 0, 2, 3.0, 1000), 0.0);
-        assert_eq!(rate(&loss, 1, 0, 4.0, 1000), 0.0);
+        let loss = Arc::new(Loss::new(config, 3));
+        let link = |from, to| LinkLoss {
+            loss: loss.clone(),
+            from,
+            to,
+        };
+        assert_eq!(rate(&link(1, 0), 1.0, 1, 1000), 0.0);
+        assert!((rate(&link(1, 0), 3.0, 1, 20_000) - 0.5).abs() < 0.02);
+        assert!((rate(&link(0, 1), 3.0, 1, 20_000) - 0.2).abs() < 0.02);
+        assert_eq!(rate(&link(0, 2), 3.0, 1, 1000), 0.0);
+        assert_eq!(rate(&link(1, 0), 4.0, 1, 1000), 0.0);
     }
 
     #[test]
@@ -472,7 +422,6 @@ mod tests {
                 good_secs: 0.9,
                 bad_secs: 0.1,
                 bad_loss: 1.0,
-                scope: BurstScope::Node,
             }),
             ..LossConfig::new(0.0)
         };
@@ -526,18 +475,7 @@ mod tests {
     fn invalid_configs_are_rejected() {
         assert!(LossConfig::new(1.5).validate().is_err());
         let unordered = LossConfig {
-            steps: vec![
-                LossStep {
-                    at_secs: 3.0,
-                    packet_loss: 0.1,
-                    ramp: false,
-                },
-                LossStep {
-                    at_secs: 1.0,
-                    packet_loss: 0.1,
-                    ramp: false,
-                },
-            ],
+            steps: vec![step(3.0, 0.1, false), step(1.0, 0.1, false)],
             ..LossConfig::new(0.0)
         };
         assert!(unordered.validate().is_err());
@@ -546,7 +484,6 @@ mod tests {
                 good_secs: 0.0,
                 bad_secs: 1.0,
                 bad_loss: 0.5,
-                scope: BurstScope::Node,
             }),
             ..LossConfig::new(0.0)
         };

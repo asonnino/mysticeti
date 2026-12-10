@@ -1,39 +1,26 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Coded symbols (sparse K-partial plan, P7): random linear combinations over GF(2) of the
-//! fragments of the blocks a node holds whole in a span of rounds, which let a receiver missing
-//! a few fragments of those rounds decode them without a pull.
+//! Coded symbols: random linear combinations over GF(2) of the fragments of the blocks a node
+//! holds whole in a span of rounds, which let a receiver missing a few fragments of those rounds
+//! decode them without a pull.
 //!
-//! A symbol names the slots `(author, round)` it covers by their bitmap ([`window::encode_rows`],
-//! one row per round from `top` down, mostly ones), and carries a seed. Fragment `i` of the block
-//! at a slot is in the symbol when a keyed hash of the seed, the slot and `i` says so (density
-//! ½). The hash multiplies, so the coefficient vectors are not confined to a small subspace as a
-//! generator linear over GF(2) would confine them. The payload is the XOR of the fragments in
-//! the symbol, each zero-padded to [`FRAGMENT_BYTES`].
-//!
-//! The symbol also carries the fragment count of each block it covers, so that a receiver can
-//! place the fragments of a block it does not hold yet. A receiver resolves each slot by the block
-//! it holds there: whole, in part, or none yet. Its unknowns are the fragments of the symbol it
-//! does not hold: those missing from the blocks held in part, and those of the blocks not held
-//! yet (which become known when they arrive). Elimination over the symbols that reach a block
-//! held in part gives the fragments determined, which go to reassembly, and the block put together
-//! is verified against its reference as any other. A slot with twins held, or whose count differs
-//! from the block held there (a twin of the sender's), leaves the symbol unused; a twin of equal
-//! count decodes garbage, and the block fails verification.
-//!
-//! In the simulator the payload may be virtual ([`Payload::Virtual`]): the symbol carries the
-//! blocks it covers, and a fragment determined is read from them. The linear algebra is the same;
-//! only the XOR of bytes is skipped, which the simulator does not need.
+//! A symbol names the slots `(author, round)` it covers by their bitmap ([`window::encode_rows`])
+//! with the fragment count of the block at each, and carries a seed; fragment `i` at a slot is in
+//! the symbol when a keyed hash of the seed, the slot and `i` says so (density ½). The payload is
+//! the XOR of the fragments in the symbol, each zero-padded to [`FRAGMENT_BYTES`]; in the
+//! simulator it may be virtual ([`Payload::Virtual`]), the blocks covered.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    ops::BitXorAssign,
     sync::Arc,
 };
 
 use minibytes::Bytes;
-use rustc_hash::{FxHashMap, FxHashSet};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     authority::Authority,
@@ -77,9 +64,7 @@ fn xor_fragment(into: &mut [u8], block: &Data<Block>, index: u16) {
     let bytes = block.serialized_bytes();
     let start = index as usize * FRAGMENT_BYTES;
     let end = (start + FRAGMENT_BYTES).min(bytes.len());
-    for (a, b) in into.iter_mut().zip(&bytes[start.min(end)..end]) {
-        *a ^= b;
-    }
+    xor(into, &bytes[start.min(end)..end]);
 }
 
 /// The payload of a symbol.
@@ -92,7 +77,8 @@ pub enum Payload {
 }
 
 /// A coded symbol.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(into = "Wire", from = "Wire")]
 pub struct Symbol {
     /// The highest round the symbol covers; its slot rows run from it down.
     pub top: RoundNumber,
@@ -180,29 +166,27 @@ struct Wire {
     data: Bytes,
 }
 
-impl Serialize for Symbol {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Wire {
-            top: self.top,
-            slots: self.slots.clone(),
-            counts: self.counts.clone(),
-            seed: self.seed,
-            data: self.data(),
+impl From<Symbol> for Wire {
+    fn from(symbol: Symbol) -> Self {
+        Self {
+            data: symbol.data(),
+            top: symbol.top,
+            slots: symbol.slots,
+            counts: symbol.counts,
+            seed: symbol.seed,
         }
-        .serialize(serializer)
     }
 }
 
-impl<'de> Deserialize<'de> for Symbol {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = Wire::deserialize(deserializer)?;
-        Ok(Self {
+impl From<Wire> for Symbol {
+    fn from(wire: Wire) -> Self {
+        Self {
             top: wire.top,
             slots: wire.slots,
             counts: wire.counts,
             seed: wire.seed,
             payload: Payload::Bytes(wire.data),
-        })
+        }
     }
 }
 
@@ -214,35 +198,26 @@ pub fn cover(
     lowest: RoundNumber,
     n: usize,
 ) -> (Vec<Data<Block>>, Vec<u8>, Vec<u8>) {
-    let mut chosen: HashMap<Slot, Data<Block>> = HashMap::new();
+    // By round from the top, then by author: the order the slots decode in.
+    let mut chosen: BTreeMap<(Reverse<RoundNumber>, Authority), Data<Block>> = BTreeMap::new();
     for block in blocks {
         if block.round() < lowest || block.round() > top || block.author().index() >= n {
             continue;
         }
-        let slot = (block.author(), block.round());
-        match chosen.get(&slot) {
+        let key = (Reverse(block.round()), block.author());
+        match chosen.get(&key) {
             Some(held) if held.reference() <= block.reference() => {}
             _ => {
-                chosen.insert(slot, block.clone());
+                chosen.insert(key, block.clone());
             }
         }
     }
     let mut rows = vec![vec![false; n]; (top - lowest + 1) as usize];
-    for (author, round) in chosen.keys() {
-        rows[(top - round) as usize][author.index()] = true;
-    }
-    // The counts in the order the slots decode: by round from the top, then by author.
     let mut counts = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        for (author, bit) in row.iter().enumerate() {
-            if *bit {
-                let block = &chosen[&(Authority::from(author), top - i as u64)];
-                window::varint(
-                    &mut counts,
-                    fragments::count(block.serialized_bytes().len()) as u64,
-                );
-            }
-        }
+    for ((Reverse(round), author), block) in &chosen {
+        rows[(top - round) as usize][author.index()] = true;
+        let count = fragments::count(block.serialized_bytes().len());
+        window::varint(&mut counts, count as u64);
     }
     let mut covered: Vec<_> = chosen.into_values().collect();
     covered.sort_by_key(|block| *block.reference());
@@ -334,8 +309,6 @@ pub struct Decoder {
     whole: BTreeMap<(RoundNumber, Authority), Vec<Data<Block>>>,
     /// The slots symbols cover at which no block is noted or found stored.
     absent: BTreeSet<Slot>,
-    /// Fragments decoded, counted.
-    pub decoded: u64,
 }
 
 impl Decoder {
@@ -348,7 +321,6 @@ impl Decoder {
             by_slot: FxHashMap::default(),
             whole: BTreeMap::new(),
             absent: BTreeSet::new(),
-            decoded: 0,
         }
     }
 
@@ -376,18 +348,13 @@ impl Decoder {
             .is_some_and(|held| held.iter().any(|b| b.reference() == reference))
     }
 
-    /// The blocks held whole at rounds `from..=to`, by reference.
+    /// The blocks held whole at rounds `from..=to`, by round and then author.
     pub fn whole_between(&self, from: RoundNumber, to: RoundNumber) -> Vec<Data<Block>> {
-        let mut out = Vec::new();
-        for ((round, _), blocks) in self.whole.range((from, Authority::default())..) {
-            if *round > to {
-                break;
-            }
-            let start = out.len();
-            out.extend(blocks.iter().cloned());
-            out[start..].sort_unstable_by_key(|block: &Data<Block>| block.reference().digest);
-        }
-        out
+        self.whole
+            .range((from, Authority::default())..)
+            .take_while(|((round, _), _)| *round <= to)
+            .flat_map(|(_, blocks)| blocks.iter().cloned())
+            .collect()
     }
 
     /// Keep `symbol`, sent by `from`; false if it is malformed.
@@ -413,12 +380,15 @@ impl Decoder {
                 self.absent.insert(*slot);
             }
         }
-        self.symbols.insert(index, Stored {
-            slots,
-            seed: symbol.seed,
-            payload: symbol.payload,
-            from,
-        });
+        self.symbols.insert(
+            index,
+            Stored {
+                slots,
+                seed: symbol.seed,
+                payload: symbol.payload,
+                from,
+            },
+        );
         true
     }
 
@@ -455,10 +425,6 @@ impl Decoder {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.symbols.len()
-    }
-
     pub fn is_empty(&self) -> bool {
         self.symbols.is_empty()
     }
@@ -485,7 +451,7 @@ impl Decoder {
                 continue;
             }
             parts
-                .entry((reference.authority, reference.round))
+                .entry(slot)
                 .and_modify(|entry| *entry = None)
                 .or_insert(Some((reference, len, held)));
         }
@@ -506,16 +472,24 @@ impl Decoder {
         if parts.is_empty() && absent.is_empty() {
             return Vec::new();
         }
-        let targets: Vec<Slot> = parts.keys().chain(&absent).copied().collect();
+        // The symbols reaching a target, usable when every slot resolves.
+        let mut relevant: Vec<usize> = parts
+            .keys()
+            .chain(&absent)
+            .flat_map(|slot| self.by_slot.get(slot).into_iter().flatten().copied())
+            .collect();
+        relevant.sort_unstable();
+        relevant.dedup();
         // The blocks held whole at the slots the relevant symbols cover, noted or stored.
         let mut whole: FxHashMap<Slot, Vec<Data<Block>>> = FxHashMap::default();
-        for &s in targets
-            .iter()
-            .flat_map(|slot| self.by_slot.get(slot).into_iter().flatten())
-        {
+        for &s in &relevant {
             for (slot, _) in &self.symbols[&s].slots {
                 whole.entry(*slot).or_insert_with(|| {
-                    let mut blocks = self.whole.get(&(slot.1, slot.0)).cloned().unwrap_or_default();
+                    let mut blocks = self
+                        .whole
+                        .get(&(slot.1, slot.0))
+                        .cloned()
+                        .unwrap_or_default();
                     for block in stored(*slot) {
                         if !blocks.iter().any(|b| b.reference() == block.reference()) {
                             blocks.push(block);
@@ -541,14 +515,6 @@ impl Decoder {
                 },
             }
         };
-        // The symbols reaching a target, usable when every slot resolves.
-        let mut relevant: Vec<usize> = targets
-            .iter()
-            .flat_map(|slot| self.by_slot.get(slot).into_iter().flatten().copied())
-            .collect::<FxHashSet<_>>()
-            .into_iter()
-            .collect();
-        relevant.sort();
         // The unknowns: fragments by slot and index, of a block held in part (with its
         // reference and length) or of none held yet.
         let mut columns: Vec<Column> = Vec::new();
@@ -699,7 +665,6 @@ impl Decoder {
                     .map(|f| (f, from)),
             );
         }
-        self.decoded += out.len() as u64;
         out
     }
 
@@ -735,9 +700,7 @@ impl Decoder {
             let Payload::Bytes(bytes) = &symbol.payload else {
                 return None;
             };
-            for (a, b) in data.iter_mut().zip(bytes.iter()) {
-                *a ^= b;
-            }
+            xor(&mut data, bytes);
             for (slot, _) in &symbol.slots {
                 match held_at(slot)? {
                     Held::None => {}
@@ -753,9 +716,7 @@ impl Decoder {
                             if let Some(part) = part
                                 && included(symbol.seed, *slot, i as u16)
                             {
-                                for (a, b) in data.iter_mut().zip(part.iter()) {
-                                    *a ^= b;
-                                }
+                                xor(&mut data, part);
                             }
                         }
                     }
@@ -766,9 +727,10 @@ impl Decoder {
     }
 }
 
-fn xor(into: &mut [u64], other: &[u64]) {
+/// XOR `other` into `into`, as far as both reach.
+fn xor<T: BitXorAssign + Copy>(into: &mut [T], other: &[T]) {
     for (a, b) in into.iter_mut().zip(other) {
-        *a ^= b;
+        *a ^= *b;
     }
 }
 
@@ -783,14 +745,27 @@ fn lowest_bit(words: &[u64]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::fragments::{Inserted, split};
+    use crate::{
+        sync::fragments::{Inserted, split},
+        test_util::sized_block as block,
+    };
 
-    /// A test block of about `bytes` serialized bytes, made large by its references.
-    fn block(author: u64, round: RoundNumber, bytes: usize) -> Data<Block> {
-        let includes = (0..bytes as u64 / 48)
-            .map(|i| BlockReference::new_test(i % 50, round - 1))
-            .collect();
-        Data::new(Block::new_for_test(Authority::new(author), round, includes))
+    /// [`cover`] of `blocks`, the blocks covered shared.
+    fn covered(
+        blocks: &[Data<Block>],
+        top: RoundNumber,
+        lowest: RoundNumber,
+        n: usize,
+    ) -> (Arc<Vec<Data<Block>>>, Vec<u8>, Vec<u8>) {
+        let (covered, slots, counts) = cover(blocks, top, lowest, n);
+        (Arc::new(covered), slots, counts)
+    }
+
+    #[test]
+    fn symbols_decode_the_missing_fragments() {
+        for real in [true, false] {
+            decodes(real);
+        }
     }
 
     fn decodes(real: bool) {
@@ -798,9 +773,8 @@ mod tests {
         let blocks: Vec<_> = (0..n as u64)
             .flat_map(|a| [block(a, 4, 3000 + 500 * a as usize), block(a, 5, 4000)])
             .collect();
-        let (covered, slots, counts) = cover(&blocks, 5, 4, n);
+        let (covered, slots, counts) = covered(&blocks, 5, 4, n);
         assert_eq!(covered.len(), 2 * n);
-        let covered = Arc::new(covered);
         // The receiver holds every block whole but two, of which it lacks one fragment each.
         let (missing_a, missing_b) = (&covered[3], &covered[12]);
         let mut decoder = Decoder::new(n);
@@ -842,21 +816,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn symbols_decode_the_missing_fragments_from_real_payloads() {
-        decodes(true);
-    }
-
-    #[test]
-    fn symbols_decode_the_missing_fragments_from_virtual_payloads() {
-        decodes(false);
-    }
-
     fn decodes_a_block_held_nothing_of(real: bool, len: usize) {
         let n = 6;
         let blocks: Vec<_> = (0..n as u64).map(|a| block(a, 3, len)).collect();
-        let (covered, slots, counts) = cover(&blocks, 3, 3, n);
-        let covered = Arc::new(covered);
+        let (covered, slots, counts) = covered(&blocks, 3, 3, n);
         // Block 5 held not at all, the rest whole.
         let mut decoder = Decoder::new(n);
         let reassembly = Reassembly::default();
@@ -899,8 +862,7 @@ mod tests {
     fn a_block_not_held_yet_adds_its_fragments_as_unknowns() {
         let n = 6;
         let blocks: Vec<_> = (0..n as u64).map(|a| block(a, 3, 3000)).collect();
-        let (covered, slots, counts) = cover(&blocks, 3, 3, n);
-        let covered = Arc::new(covered);
+        let (covered, slots, counts) = covered(&blocks, 3, 3, n);
         // Block 0 held but for fragment 1, block 5 not at all, the rest whole.
         let mut decoder = Decoder::new(n);
         let mut reassembly = Reassembly::default();
@@ -932,10 +894,18 @@ mod tests {
     fn a_symbol_round_trips_on_the_wire_and_one_symbol_alone_is_too_few() {
         let n = 4;
         let blocks: Vec<_> = (0..4).map(|a| block(a, 3, 2000)).collect();
-        let (covered, slots, counts) = cover(&blocks, 3, 2, n);
-        let covered = Arc::new(covered);
+        let (covered, slots, counts) = covered(&blocks, 3, 2, n);
         let symbol = encode(&covered, &slots, &counts, 3, [7], false).remove(0);
-        let wire: Symbol = bincode::deserialize(&bincode::serialize(&symbol).unwrap()).unwrap();
+        let bytes = bincode::serialize(&symbol).unwrap();
+        let expected = Wire {
+            top: symbol.top,
+            slots: symbol.slots.clone(),
+            counts: symbol.counts.clone(),
+            seed: symbol.seed,
+            data: symbol.data(),
+        };
+        assert_eq!(bytes, bincode::serialize(&expected).unwrap());
+        let wire: Symbol = bincode::deserialize(&bytes).unwrap();
         assert_eq!(wire.data().as_ref(), symbol.data().as_ref());
         assert_eq!(wire.slot_list(n), symbol.slot_list(n));
         // Block 0 held in part, block 3 not at all: the symbol waits.

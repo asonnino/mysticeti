@@ -23,7 +23,6 @@ use dag::storage::Storage;
 /// multi-leaders, backup leaders, and pipelines.
 pub struct Committer {
     block_reader: BlockReader,
-    total_stake: Stake,
     base_committers: Vec<BaseCommitter>,
     quorum_threshold: Stake,
     leader_wait: bool,
@@ -62,7 +61,6 @@ impl Committer {
 
         Self {
             block_reader,
-            total_stake: committee.total_stake(),
             base_committers,
             quorum_threshold: protocol.quorum_threshold,
             leader_wait: protocol.leader_wait,
@@ -79,9 +77,10 @@ impl Committer {
 
     /// Decide by the K-partial rule (`crate::sparse`) with windows to depth `depth`.
     pub fn with_kpartial(mut self, depth: u64) -> Self {
-        let total = self.total_stake;
-        let validity = total - self.quorum_threshold + 1;
         for committer in &mut self.base_committers {
+            let validity = committer
+                .committee
+                .validity_threshold(self.quorum_threshold);
             committer.set_kpartial(depth, validity);
         }
         self
@@ -278,7 +277,7 @@ mod tests {
             anchor_link_size: 1,
             wave_length: 3,
             merged_certificates: false,
-            leader_count: NonZeroUsize::new(1).unwrap(),
+            leader_count: NonZeroUsize::MIN,
             pipeline: false,
             leader_wait: true,
             require_crypto: false,
