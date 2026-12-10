@@ -97,16 +97,32 @@ impl Replica {
             CryptoEngine::enabled(private_config.keypair)
         };
 
-        // Network: user-provided, or bind TCP.
+        // Network: user-provided, or bind TCP (and UDP, when configured).
         let network = match network_override {
             Some(network) => network,
             None => {
+                if parameters
+                    .dag
+                    .sync
+                    .coding
+                    .as_ref()
+                    .is_some_and(|coding| coding.virtual_payload)
+                {
+                    return Err(eyre!("coding.virtual_payload works only in the simulator"));
+                }
                 let mut binding_address = public_config
                     .network_address(authority)
                     .ok_or_else(|| eyre!("No network address for authority {authority}"))?;
                 binding_address.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
                 let addresses: Vec<SocketAddr> = public_config.all_network_addresses().collect();
-                Network::load(&addresses, authority, binding_address, metrics.clone()).await
+                Network::load(
+                    &addresses,
+                    authority,
+                    binding_address,
+                    metrics.clone(),
+                    parameters.dag.udp.clone(),
+                )
+                .await
             }
         };
 

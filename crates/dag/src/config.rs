@@ -79,6 +79,37 @@ pub struct DagParameters {
         with = "serde_yaml::with::singleton_map"
     )]
     pub design: Design,
+    /// The least time, in ms, between a replica's blocks at the frontier: a block of a round no
+    /// other author has a block of yet waits this long after the replica's previous block. A
+    /// replica behind the others builds at once. No pacing when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_ms: Option<u64>,
+    /// Carry blocks, fragments and coded symbols over UDP, one packet each, instead of TCP; the
+    /// other messages stay on TCP. Real networking only: the simulator has its own links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp: Option<UdpParameters>,
+}
+
+/// The UDP transport of a replica.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct UdpParameters {
+    /// The rate at which a replica sends its packets, over all peers, in Mb/s.
+    pub rate_mbps: f64,
+    /// The size of the socket's send and receive buffers, in bytes.
+    pub buffer_bytes: usize,
+    /// The share of received packets dropped on purpose, to test under loss.
+    pub drop: f64,
+}
+
+impl Default for UdpParameters {
+    fn default() -> Self {
+        Self {
+            rate_mbps: 1000.0,
+            buffer_bytes: 8 << 20,
+            drop: 0.0,
+        }
+    }
 }
 
 /// The shape of the DAG and what a replica needs before it admits a block.
@@ -397,6 +428,8 @@ impl Default for DagParameters {
             sync: SyncParameters::default(),
             build: BuildRule::Stock,
             design: Design::Stock,
+            pace_ms: None,
+            udp: None,
         }
     }
 }

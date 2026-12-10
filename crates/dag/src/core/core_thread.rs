@@ -20,6 +20,9 @@ pub trait CoreDispatch<C: Ctx, D: DagConsensus>: Send + Sync {
 
     fn force_new_block(&self, round: RoundNumber) -> impl Future<Output = ()> + Send + '_;
 
+    /// Propose a new block if the core is ready for one, as when blocks arrive.
+    fn try_new_block(&self) -> impl Future<Output = ()> + Send + '_;
+
     fn cleanup(&self) -> impl Future<Output = ()> + Send + '_;
 
     fn get_missing_blocks(&self) -> impl Future<Output = Vec<HashSet<BlockReference>>> + Send + '_;
@@ -44,6 +47,7 @@ pub trait CoreDispatch<C: Ctx, D: DagConsensus>: Send + Sync {
 enum CoreThreadCommand {
     AddBlocks(Vec<Data<Block>>, oneshot::Sender<()>),
     ForceNewBlock(RoundNumber, oneshot::Sender<()>),
+    TryNewBlock(oneshot::Sender<()>),
     Cleanup(oneshot::Sender<()>),
     GetMissing(oneshot::Sender<Vec<HashSet<BlockReference>>>),
     PullState(oneshot::Sender<PullState>),
@@ -99,6 +103,12 @@ impl<C: Ctx, D: DagConsensus> CoreDispatch<C, D> for ThreadedDispatcher<C, D> {
     async fn force_new_block(&self, round: RoundNumber) {
         let (tx, rx) = oneshot::channel();
         self.send(CoreThreadCommand::ForceNewBlock(round, tx)).await;
+        rx.await.expect("core thread is not expected to stop");
+    }
+
+    async fn try_new_block(&self) {
+        let (tx, rx) = oneshot::channel();
+        self.send(CoreThreadCommand::TryNewBlock(tx)).await;
         rx.await.expect("core thread is not expected to stop");
     }
 
@@ -165,6 +175,11 @@ impl<C: Ctx, D: DagConsensus> CoreThread<C, D> {
                 }
                 CoreThreadCommand::ForceNewBlock(round, sender) => {
                     let committed = self.syncer.force_new_block(round);
+                    self.forward_commits(committed);
+                    sender.send(()).ok();
+                }
+                CoreThreadCommand::TryNewBlock(sender) => {
+                    let committed = self.syncer.try_new_block();
                     self.forward_commits(committed);
                     sender.send(()).ok();
                 }

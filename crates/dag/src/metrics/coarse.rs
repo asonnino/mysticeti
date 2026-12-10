@@ -20,7 +20,8 @@ use super::names::{
     GLOBAL_IN_MEMORY_BLOCKS_BYTES, INTER_BLOCK_LATENCY_S, LABEL_AUTHORITY, LABEL_COMMIT_TYPE,
     LABEL_FULFILLED, LABEL_KIND, LABEL_PROC, LATENCY_S, LATENCY_SQUARED_S, LEADER_TIMEOUT_TOTAL,
     MESSAGE_BYTES_SENT_TOTAL, MESSAGES_SENT_TOTAL, MISSING_BLOCKS, MessageKind,
-    REPROPOSED_TRANSACTIONS_TOTAL, SUBMITTED_TRANSACTIONS, UTILIZATION_TIMER, WAL_MAPPINGS,
+    REPROPOSED_TRANSACTIONS_TOTAL, SUBMITTED_TRANSACTIONS, UDP_PACKETS_TOTAL, UTILIZATION_TIMER,
+    WAL_MAPPINGS,
 };
 use crate::authority::Authority;
 
@@ -71,6 +72,8 @@ pub(super) struct CoarseMetrics {
     pub reproposed_transactions_total: IntCounter,
     /// Fragments decoded from coded symbols.
     pub decoded_fragments_total: IntCounter,
+    /// UDP packets, by `event`: sent, received, dropped on purpose, failed to send.
+    pub udp_packets_total: IntCounterVec,
     pub inter_block_latency_s: Histogram,
 
     pub block_store_unloaded_blocks: IntCounter,
@@ -215,6 +218,13 @@ impl CoarseMetrics {
             decoded_fragments_total: register_int_counter_with_registry!(
                 DECODED_FRAGMENTS_TOTAL,
                 "Fragments decoded from coded symbols",
+                registry,
+            )
+            .unwrap(),
+            udp_packets_total: register_int_counter_vec_with_registry!(
+                UDP_PACKETS_TOTAL,
+                "UDP packets sent, received, dropped on purpose and failed to send",
+                &["event"],
                 registry,
             )
             .unwrap(),

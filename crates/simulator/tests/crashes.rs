@@ -6,9 +6,16 @@
 mod common;
 
 use common::{SPARSE, both_rules, commits};
-use dag::{authority::Authority, events::Event};
+use dag::{
+    authority::Authority,
+    config::{PullParameters, SyncParameters},
+    events::Event,
+};
 use replica::result::{Outcome, RunResult};
-use simulator::{NetworkTopology, SimulationConfig, SimulationRunner, UplinkConfig, config::Crash};
+use simulator::{
+    LatencyModel, NetworkTopology, SimulationConfig, SimulationRunner, UplinkConfig, config::Crash,
+    latency::UniformLatency,
+};
 
 /// A run of `n` nodes for `secs` seconds with `crashes`, recording events.
 fn config(n: usize, secs: u64, crashes: Vec<Crash>) -> SimulationConfig {
@@ -217,4 +224,53 @@ fn a_slow_downlink_delays_a_rejoining_node() {
         slow / 1_000_000,
         unlimited / 1_000_000
     );
+}
+
+/// Paced at 50 ms over links of 1 to 3 ms, the nodes build a block every 50 ms at the frontier,
+/// and a node that restarts 80 rounds behind builds its way up at once.
+#[test]
+fn pacing_slows_the_frontier_but_not_a_restarted_node() {
+    let mut config = config(
+        4,
+        12,
+        vec![Crash {
+            node: 1,
+            at_secs: 3.0,
+            restart_after_secs: Some(4.0),
+        }],
+    );
+    config.latency = LatencyModel::Uniform(UniformLatency { range_ms: 1..3 });
+    let dag = &mut config.replica_parameters.dag;
+    dag.pace_ms = Some(50);
+    dag.sync = SyncParameters {
+        stream_backlog: true,
+        resubscribe_ms: Some(1000),
+        pull: Some(PullParameters {
+            timer_ms: 100,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let result = SimulationRunner::new(config).run().unwrap();
+    assert_eq!(result.outcome, Outcome::Pass);
+    let node0 = built(&result, 0);
+    let (last, _) = *node0.last().unwrap();
+    assert!(
+        (200..=241).contains(&last),
+        "node 0 reached round {last} in 12 s"
+    );
+    let gaps = node0.windows(2).map(|w| w[1].1 - w[0].1);
+    assert!(
+        gaps.clone().all(|gap| gap >= 50_000_000),
+        "{:?}",
+        gaps.collect::<Vec<_>>()
+    );
+    let restart_ns = 7_000_000_000;
+    let catch_up = catch_up_ns(&result, restart_ns).expect("node 1 catches up");
+    let rebuilt = built(&result, 1)
+        .iter()
+        .filter(|(_, t)| (restart_ns..restart_ns + catch_up).contains(t))
+        .count();
+    assert!(rebuilt > 50, "node 1 built {rebuilt} blocks catching up");
+    assert!(catch_up < 100_000_000, "node 1 caught up in {catch_up} ns");
 }

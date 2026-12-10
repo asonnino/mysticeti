@@ -59,6 +59,12 @@ impl<D: DagConsensus> CoreDispatch<SimulatorContext, D> for InlineDispatcher<D> 
         self.forward_commits(committed).await;
     }
 
+    async fn try_new_block(&self) {
+        let mut syncer = self.syncer.lock().await;
+        let committed = syncer.try_new_block();
+        self.forward_commits(committed).await;
+    }
+
     async fn cleanup(&self) {
         self.syncer.lock().await.core_mut().cleanup();
     }

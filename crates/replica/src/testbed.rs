@@ -25,8 +25,8 @@ use std::{
 };
 
 use dag::{
-    authority::Authority, context::TokioCtx, core::syncer::Syncer, metrics::Metrics,
-    storage::Storage,
+    authority::Authority, context::TokioCtx, core::syncer::Syncer, events::EventLog,
+    metrics::Metrics, storage::Storage,
 };
 use eyre::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,9 @@ pub struct TestbedConfig {
     pub committee_size: usize,
     pub replica_parameters: ReplicaParameters,
     pub load_generator: LoadGeneratorConfig,
+    /// Record every replica's events (blocks built, admitted and held, decisions, outputs).
+    #[serde(default)]
+    pub record_events: bool,
 }
 
 /// Builder for a local-testbed run. Holds the configuration; consume via [`Self::run`]
@@ -133,6 +136,7 @@ struct LocalTestbedState {
     /// not used".
     _metrics_servers: Vec<JoinHandle<()>>,
     _load_generators: Vec<JoinHandle<()>>,
+    events: Option<Arc<EventLog>>,
     started_at: Instant,
 }
 
@@ -165,6 +169,7 @@ impl LocalTestbedState {
         let mut metrics_servers = Vec::with_capacity(committee_size);
         let mut load_generators = Vec::with_capacity(committee_size);
         let mut metrics_per_replica: Vec<Arc<Metrics>> = Vec::with_capacity(committee_size);
+        let events = config.record_events.then(|| Arc::new(EventLog::default()));
 
         for (index, private_config) in private_configs.into_iter().enumerate() {
             let authority = Authority::from(index);
@@ -173,6 +178,9 @@ impl LocalTestbedState {
                 .expect("metrics address must exist for every authority we just constructed");
             let registry = MetricsRegistry::new();
             let metrics = Metrics::new(&registry, committee_size, None);
+            if let Some(events) = &events {
+                metrics.set_event_sink(events.clone());
+            }
             metrics_per_replica.push(metrics.clone());
             let mut handle = ReplicaBuilder::new(authority, public_config.clone(), private_config)
                 .with_storage(StorageKind::Ephemeral)
@@ -197,6 +205,7 @@ impl LocalTestbedState {
             metrics_per_replica,
             _metrics_servers: metrics_servers,
             _load_generators: load_generators,
+            events,
             started_at: Instant::now(),
         })
     }
@@ -207,7 +216,10 @@ impl LocalTestbedState {
     async fn collect_result(self) -> Result<RunResult<TestbedConfig>> {
         let elapsed = self.started_at.elapsed();
         let Self {
-            config, handles, ..
+            config,
+            handles,
+            events,
+            ..
         } = self;
 
         let mut syncers = Vec::with_capacity(handles.len());
@@ -220,12 +232,9 @@ impl LocalTestbedState {
             .collect();
         let storages: Vec<Storage> = syncers.into_iter().map(Syncer::into_storage).collect();
 
-        Ok(RunResult::new(
-            snapshots,
-            storages,
-            config,
-            elapsed,
-            RunKind::Testbed,
-        ))
+        Ok(
+            RunResult::new(snapshots, storages, config, elapsed, RunKind::Testbed)
+                .with_events(events.map(|log| log.take()).unwrap_or_default()),
+        )
     }
 }

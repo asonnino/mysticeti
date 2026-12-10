@@ -42,7 +42,7 @@ pub async fn networks_and_addresses(
             .zip(metrics.iter())
             .enumerate()
             .map(|(i, (address, metrics))| {
-                Network::from_socket_addresses(&addresses, i, *address, metrics.clone())
+                Network::from_socket_addresses(&addresses, i, *address, metrics.clone(), None)
             });
     let networks = join_all(networks).await;
     (networks, addresses)

@@ -135,6 +135,14 @@ impl Metrics {
         self.coarse.decoded_fragments_total.inc_by(count);
     }
 
+    /// One UDP packet `event`: `sent`, `received`, `dropped` or `failed`.
+    pub fn inc_udp_packets(&self, event: &str) {
+        self.coarse
+            .udp_packets_total
+            .with_label_values(&[event])
+            .inc();
+    }
+
     pub fn inc_core_lock_enqueued(&self) {
         self.coarse.core_lock_enqueued.inc();
     }

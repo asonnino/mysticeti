@@ -85,7 +85,7 @@ pub struct Symbol {
     /// The slots it covers, encoded rows of `n` bits, row `i` for round `top - i`.
     pub slots: Vec<u8>,
     /// The fragment count of the block at each slot covered, in the order of
-    /// [`Symbol::slot_list`], as varints.
+    /// [`Symbol::slot_list`] ([`pack_counts`]).
     pub counts: Vec<u8>,
     pub seed: u64,
     pub payload: Payload,
@@ -102,16 +102,8 @@ impl Symbol {
     /// of `n`; `None` if malformed.
     pub fn covered(&self, n: usize) -> Option<Vec<(Slot, u16)>> {
         let slots = self.slot_list(n)?;
-        let mut rest = self.counts.as_slice();
-        let mut out = Vec::with_capacity(slots.len());
-        for slot in slots {
-            let count = window::read_varint(&mut rest)?;
-            if count == 0 || count > MAX_FRAGMENTS {
-                return None;
-            }
-            out.push((slot, count as u16));
-        }
-        rest.is_empty().then_some(out)
+        let counts = unpack_counts(&self.counts, slots.len())?;
+        Some(slots.into_iter().zip(counts).collect())
     }
 
     /// The slots the symbol covers, for a committee of `n`; `None` if malformed.
@@ -213,15 +205,57 @@ pub fn cover(
         }
     }
     let mut rows = vec![vec![false; n]; (top - lowest + 1) as usize];
-    let mut counts = Vec::new();
+    let mut counts = Vec::with_capacity(chosen.len());
     for ((Reverse(round), author), block) in &chosen {
         rows[(top - round) as usize][author.index()] = true;
-        let count = fragments::count(block.serialized_bytes().len());
-        window::varint(&mut counts, count as u64);
+        counts.push(fragments::count(block.serialized_bytes().len()));
     }
+    let counts = pack_counts(&counts);
     let mut covered: Vec<_> = chosen.into_values().collect();
     covered.sort_by_key(|block| *block.reference());
     (covered, window::encode_rows(&rows), counts)
+}
+
+/// Fragment counts, each at least 1, as one byte giving a width `w`, then each count less one in
+/// `w` bits, least significant first: one byte when every block is one fragment.
+pub fn pack_counts(counts: &[u16]) -> Vec<u8> {
+    let width = counts
+        .iter()
+        .map(|c| u16::BITS - (c - 1).leading_zeros())
+        .max()
+        .unwrap_or(0);
+    let mut out = vec![0u8; 1 + (counts.len() * width as usize).div_ceil(8)];
+    out[0] = width as u8;
+    for (i, count) in counts.iter().enumerate() {
+        for bit in 0..width as usize {
+            if (count - 1) >> bit & 1 == 1 {
+                let at = i * width as usize + bit;
+                out[1 + at / 8] |= 1 << (at % 8);
+            }
+        }
+    }
+    out
+}
+
+/// The `len` counts [`pack_counts`] wrote, if `packed` holds exactly them.
+fn unpack_counts(packed: &[u8], len: usize) -> Option<Vec<u16>> {
+    let (&width, bits) = packed.split_first()?;
+    let width = width as usize;
+    if width > 12 || bits.len() != (len * width).div_ceil(8) {
+        return None;
+    }
+    let counts: Vec<u16> = (0..len)
+        .map(|i| {
+            (0..width).fold(1, |count, bit| {
+                let at = i * width + bit;
+                count + (((bits[at / 8] >> (at % 8)) & 1) as u16) * (1 << bit)
+            })
+        })
+        .collect();
+    counts
+        .iter()
+        .all(|&c| c as u64 <= MAX_FRAGMENTS)
+        .then_some(counts)
 }
 
 /// Symbols of `seeds` over `covered` with slot rows `slots` and fragment counts `counts`
@@ -751,6 +785,22 @@ mod tests {
     };
 
     /// [`cover`] of `blocks`, the blocks covered shared.
+    #[test]
+    fn counts_pack_and_unpack() {
+        for counts in [
+            vec![1u16; 100],
+            vec![1, 2, 3, 4, 1, 1],
+            vec![4096, 1],
+            vec![],
+        ] {
+            let packed = pack_counts(&counts);
+            assert_eq!(unpack_counts(&packed, counts.len()), Some(counts.clone()));
+        }
+        assert_eq!(pack_counts(&[1; 100]), vec![0]);
+        assert_eq!(pack_counts(&[1, 4, 2, 3]).len(), 2);
+        assert_eq!(unpack_counts(&[2, 0], 5), None);
+    }
+
     fn covered(
         blocks: &[Data<Block>],
         top: RoundNumber,

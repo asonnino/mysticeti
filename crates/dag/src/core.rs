@@ -11,6 +11,7 @@ use std::{
     collections::{HashSet, VecDeque},
     mem,
     sync::Arc,
+    time::Duration,
 };
 
 use self::{
@@ -60,6 +61,8 @@ pub struct Core<C: Ctx, D: DagConsensus> {
     design: Design,
     /// The depth K of the window bitmap the blocks built carry; none when unset.
     bitmap_depth: Option<RoundNumber>,
+    /// The least time between the replica's blocks at the frontier ([`Self::pace_wait`]).
+    pace: Duration,
     /// Under the K-partial designs, the own blocks built and not yet output, by round.
     unoutput: std::collections::BTreeMap<RoundNumber, Data<Block>>,
 }
@@ -197,6 +200,7 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
             build: BuildRule::Stock,
             design: Design::Stock,
             bitmap_depth: None,
+            pace: Duration::ZERO,
             unoutput: Default::default(),
         };
 
@@ -597,6 +601,31 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         }
     }
 
+    /// The least time between the replica's blocks at the frontier.
+    pub fn pace(&self) -> Duration {
+        self.pace
+    }
+
+    /// How long the replica waits yet before it builds its block of the threshold clock's round.
+    /// Only at the frontier, when it has seen no block of another author, admitted or pending, of
+    /// that round or above: until [`Self::pace`] after its previous block. A replica behind the
+    /// others does not wait.
+    pub fn pace_wait(&self) -> Duration {
+        if self.pace.is_zero() {
+            return Duration::ZERO;
+        }
+        let round = self.threshold_clock.get_round();
+        let reader = self.storage.block_reader();
+        let pending = self.block_manager.highest_pending();
+        let behind = self.committee.authorities().any(|a| {
+            a != self.authority && reader.last_seen_by_authority(a).max(pending[a.index()]) >= round
+        });
+        if behind {
+            return Duration::ZERO;
+        }
+        (self.last_own_block.block.timestamp() + self.pace).saturating_sub(C::timestamp_utc())
+    }
+
     /// Take from `parameters` the build rule, the design with its admission rule, and the depth
     /// of the window bitmap the blocks built carry.
     pub fn configure(&mut self, parameters: &DagParameters) {
@@ -606,6 +635,7 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
             let quorum = self.quorum_threshold();
             self.block_manager.set_kpartial(depth, quorum);
         }
+        self.pace = Duration::from_millis(parameters.pace_ms.unwrap_or(0));
         self.bitmap_depth = parameters
             .sync
             .pull

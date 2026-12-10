@@ -17,6 +17,7 @@ pub const COMMITTED_LEADERS_TOTAL: &str = "committed_leaders_total";
 pub const LEADER_TIMEOUT_TOTAL: &str = "leader_timeout_total";
 pub const EXCLUDED_BLOCKS_TOTAL: &str = "excluded_blocks_total";
 pub const DECODED_FRAGMENTS_TOTAL: &str = "decoded_fragments_total";
+pub const UDP_PACKETS_TOTAL: &str = "udp_packets_total";
 pub const REPROPOSED_TRANSACTIONS_TOTAL: &str = "reproposed_transactions_total";
 pub const SUBMITTED_TRANSACTIONS: &str = "submitted_transactions";
 pub const MISSING_BLOCKS: &str = "missing_blocks";

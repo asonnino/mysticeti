@@ -66,6 +66,8 @@ pub struct NetworkSyncerInner<C: Ctx, D: DagConsensus> {
     pub(crate) quorum_threshold: Stake,
     crypto: CryptoVerifier,
     round_timeout: Duration,
+    /// The least time between the replica's blocks at the frontier; zero for no pacing.
+    pace: Duration,
     pub(crate) sync: SyncParameters,
     /// The shape of the DAG, which `Block::verify` checks.
     pub(crate) design: Design,
@@ -105,6 +107,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
         let crypto = core.verifier();
         let wal_syncer = core.wal_syncer();
         let block_reader = core.block_reader().clone();
+        let pace = core.pace();
         let mut syncer = Syncer::new(
             core,
             SyncerSignals::new(notify.clone()),
@@ -126,6 +129,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
             quorum_threshold,
             crypto,
             round_timeout,
+            pace,
             design,
             queueing: sync
                 .pull
@@ -448,6 +452,11 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
     #[tracing::instrument(level = "debug", skip_all)]
     async fn round_timeout_task(inner: Arc<NetworkSyncerInner<C, D>>) -> Option<()> {
         let round_timeout = inner.round_timeout;
+        // Once the pace after the replica's last block has passed, try to build once more: the
+        // blocks that made it ready may have come while it waited. Armed again on each new own
+        // block, however it was built: this task misses the signal of a block it built itself.
+        let mut paced = true;
+        let mut last_round = None;
         loop {
             let notified = inner.notify.notified();
             let round = inner
@@ -455,11 +464,19 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                 .last_own_block_ref()
                 .map(|b| b.round())
                 .unwrap_or_default();
+            if last_round != Some(round) {
+                last_round = Some(round);
+                paced = inner.pace.is_zero();
+            }
             ctx_select! { C;
                 _sleep = C::sleep(round_timeout) => {
                     tracing::debug!("Timeout {round}");
                     // todo - more then one round timeout can happen, need to fix this
                     inner.syncer.force_new_block(round).await;
+                }
+                _paced = C::sleep(inner.pace), if !paced => {
+                    paced = true;
+                    inner.syncer.try_new_block().await;
                 }
                 _notified = notified => {
                     // restart loop

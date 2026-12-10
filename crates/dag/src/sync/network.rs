@@ -24,12 +24,23 @@ use tokio::{
 use crate::{
     authority::Authority,
     block::{Block, BlockReference, RoundNumber},
+    config::UdpParameters,
     data::Data,
     metrics::{Metrics, print_network_address_table},
-    sync::{coding::Symbol, fragments::Fragment, loss::Report},
+    sync::{coding::Symbol, fragments::Fragment, loss::Report, udp::Datagrams},
 };
 
 const PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The longest wait for a connection, or for the peer's handshake on it, before trying again.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The peer's handshake, or an error if it does not come within [`CONNECT_TIMEOUT`].
+async fn read_handshake(stream: &mut TcpStream) -> io::Result<u64> {
+    tokio::time::timeout(CONNECT_TIMEOUT, stream.read_u64())
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no handshake"))?
+}
 
 /// When a message was sent, by its sender's clock (see [`super::queueing`]), and, with adaptive
 /// coding, the sender's loss report ([`Report`]).
@@ -90,9 +101,10 @@ impl Network {
         our_id: Authority,
         local_addr: SocketAddr,
         metrics: Arc<Metrics>,
+        udp: Option<UdpParameters>,
     ) -> Self {
         print_network_address_table(addresses);
-        Self::from_socket_addresses(addresses, our_id.index(), local_addr, metrics).await
+        Self::from_socket_addresses(addresses, our_id.index(), local_addr, metrics, udp).await
     }
 
     pub fn connection_receiver(&mut self) -> &mut mpsc::Receiver<Connection> {
@@ -104,6 +116,7 @@ impl Network {
         our_id: usize,
         local_addr: SocketAddr,
         metrics: Arc<Metrics>,
+        udp: Option<UdpParameters>,
     ) -> Self {
         if our_id >= addresses.len() {
             panic!(
@@ -114,9 +127,21 @@ impl Network {
         let server = TcpListener::bind(local_addr)
             .await
             .expect("Failed to bind to local socket");
-        let mut worker_senders: HashMap<SocketAddr, mpsc::UnboundedSender<TcpStream>> =
+        let mut worker_senders: HashMap<usize, mpsc::UnboundedSender<TcpStream>> =
             HashMap::default();
         let handle = Handle::current();
+        let datagrams = udp.map(|params| {
+            let datagrams = Datagrams::bind(
+                local_addr,
+                our_id,
+                addresses.to_vec(),
+                params,
+                metrics.clone(),
+            )
+            .expect("Failed to bind UDP socket");
+            handle.spawn(datagrams.clone().receive());
+            datagrams
+        });
         let (connection_sender, connection_receiver) = mpsc::channel(16);
         for (id, address) in addresses.iter().enumerate() {
             if id == our_id {
@@ -124,18 +149,20 @@ impl Network {
             }
             let (sender, receiver) = mpsc::unbounded_channel();
             assert!(
-                worker_senders.insert(*address, sender).is_none(),
+                addresses.iter().filter(|a| *a == address).count() == 1,
                 "Duplicated address {} in list",
                 address
             );
+            worker_senders.insert(id, sender);
             handle.spawn(
                 Worker {
                     peer: *address,
                     peer_id: id,
+                    our_id,
                     connection_sender: connection_sender.clone(),
-                    bind_addr: bind_addr(local_addr),
                     active_immediately: id < our_id,
                     metrics: metrics.clone(),
+                    datagrams: datagrams.clone(),
                 }
                 .run(receiver),
             );
@@ -143,7 +170,7 @@ impl Network {
         handle.spawn(
             Server {
                 server,
-                worker_senders,
+                worker_senders: Arc::new(worker_senders),
             }
             .run(),
         );
@@ -155,55 +182,44 @@ impl Network {
 
 struct Server {
     server: TcpListener,
-    worker_senders: HashMap<SocketAddr, mpsc::UnboundedSender<TcpStream>>,
+    worker_senders: Arc<HashMap<usize, mpsc::UnboundedSender<TcpStream>>>,
 }
 
 impl Server {
+    /// Accept connections, and hand each to the worker of the peer its handshake names.
     async fn run(self) {
         loop {
-            let (socket, remote_peer) = self.server.accept().await.expect("Accept failed");
-            let remote_peer = remote_to_local_port(remote_peer);
-            if let Some(sender) = self.worker_senders.get(&remote_peer) {
-                sender.send(socket).ok();
-            } else {
-                tracing::warn!("Dropping connection from unknown peer {remote_peer}");
-            }
+            let (mut socket, remote) = self.server.accept().await.expect("Accept failed");
+            let worker_senders = self.worker_senders.clone();
+            tokio::spawn(async move {
+                let peer = match read_handshake(&mut socket).await {
+                    Ok(handshake) if handshake & !Worker::PEER_MASK == Worker::ACTIVE_HANDSHAKE => {
+                        (handshake & Worker::PEER_MASK) as usize
+                    }
+                    _ => {
+                        tracing::warn!("Dropping a connection from {remote} without a handshake");
+                        return;
+                    }
+                };
+                match worker_senders.get(&peer) {
+                    Some(sender) => {
+                        sender.send(socket).ok();
+                    }
+                    None => tracing::warn!("Dropping a connection from unknown peer {peer}"),
+                }
+            });
         }
     }
-}
-
-// just ignore these two functions for now :)
-fn remote_to_local_port(mut remote_peer: SocketAddr) -> SocketAddr {
-    match &mut remote_peer {
-        SocketAddr::V4(v4) => {
-            v4.set_port(v4.port() / 10);
-        }
-        SocketAddr::V6(v6) => {
-            v6.set_port(v6.port() / 10);
-        }
-    }
-    remote_peer
-}
-
-fn bind_addr(mut local_peer: SocketAddr) -> SocketAddr {
-    match &mut local_peer {
-        SocketAddr::V4(v4) => {
-            v4.set_port(v4.port() * 10);
-        }
-        SocketAddr::V6(v6) => {
-            v6.set_port(v6.port() * 10);
-        }
-    }
-    local_peer
 }
 
 struct Worker {
     peer: SocketAddr,
     peer_id: usize,
+    our_id: usize,
     connection_sender: mpsc::Sender<Connection>,
-    bind_addr: SocketAddr,
     active_immediately: bool,
     metrics: Arc<Metrics>,
+    datagrams: Option<Arc<Datagrams>>,
 }
 
 struct WorkerConnection {
@@ -211,10 +227,13 @@ struct WorkerConnection {
     receiver: mpsc::Receiver<NetworkMessage>,
     peer_id: usize,
     metrics: Arc<Metrics>,
+    datagrams: Option<Arc<Datagrams>>,
 }
 
 impl Worker {
+    /// The connecting side's handshake, with its authority index in the low bits.
     const ACTIVE_HANDSHAKE: u64 = 0xFEFE0000;
+    const PEER_MASK: u64 = 0xFFFF;
     const PASSIVE_HANDSHAKE: u64 = 0x0000AEAE;
     const MAX_SIZE: u32 = 16 * 1024 * 1024;
 
@@ -255,23 +274,27 @@ impl Worker {
         // this is critical to avoid race between active and passive connections
         tokio::time::sleep(delay).await;
         let mut stream = loop {
-            let socket = if self.bind_addr.is_ipv4() {
+            let socket = if peer.is_ipv4() {
                 TcpSocket::new_v4().unwrap()
             } else {
                 TcpSocket::new_v6().unwrap()
             };
-            socket.set_reuseport(true).unwrap();
-            socket.bind(self.bind_addr).unwrap();
-            match socket.connect(peer).await {
-                Ok(stream) => break stream,
-                Err(_err) => {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+            // A connect whose SYN was dropped waits out the kernel's retransmissions, over ten
+            // seconds; a new attempt is quicker.
+            match tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(peer)).await {
+                Ok(Ok(stream)) => break stream,
+                Ok(Err(err)) => {
+                    tracing::debug!("Connect to {peer} failed: {err}");
+                    tokio::time::sleep(Duration::from_secs(1)).await
                 }
+                Err(_) => tracing::debug!("Connect to {peer} timed out"),
             }
         };
         stream.set_nodelay(true)?;
-        stream.write_u64(Self::ACTIVE_HANDSHAKE).await?;
-        let handshake = stream.read_u64().await?;
+        stream
+            .write_u64(Self::ACTIVE_HANDSHAKE | self.our_id as u64)
+            .await?;
+        let handshake = read_handshake(&mut stream).await?;
         if handshake != Self::PASSIVE_HANDSHAKE {
             tracing::warn!("Invalid passive handshake: {handshake}");
             return Ok(());
@@ -290,12 +313,8 @@ impl Worker {
     )]
     async fn handle_passive_stream(&self, mut stream: TcpStream) -> io::Result<()> {
         stream.set_nodelay(true)?;
+        // The server has read the active handshake, to know the peer.
         stream.write_u64(Self::PASSIVE_HANDSHAKE).await?;
-        let handshake = stream.read_u64().await?;
-        if handshake != Self::ACTIVE_HANDSHAKE {
-            tracing::warn!("Invalid active handshake: {handshake}");
-            return Ok(());
-        }
         let Some(connection) = self.make_connection().await else {
             // todo - pass signal to break the main loop
             return Ok(());
@@ -314,12 +333,14 @@ impl Worker {
             receiver,
             peer_id,
             metrics,
+            datagrams,
         } = connection;
         tracing::debug!("Connected to {}", peer_id);
         let (reader, writer) = stream.into_split();
         let (pong_sender, pong_receiver) = mpsc::channel(16);
         let write_fut =
-            Self::handle_write_stream(writer, receiver, pong_receiver, metrics, peer_id).boxed();
+            Self::handle_write_stream(writer, receiver, pong_receiver, metrics, peer_id, datagrams)
+                .boxed();
         let read_fut = Self::handle_read_stream(reader, sender, pong_sender).boxed();
         let (r, _, _) = select_all([write_fut, read_fut]).await;
         tracing::debug!("Disconnected from {}", peer_id);
@@ -332,6 +353,7 @@ impl Worker {
         mut pong_receiver: mpsc::Receiver<i64>,
         metrics: Arc<Metrics>,
         peer_id: usize,
+        datagrams: Option<Arc<Datagrams>>,
     ) -> io::Result<()> {
         let start = Instant::now();
         let mut ping_deadline = start + PING_INTERVAL;
@@ -409,6 +431,10 @@ impl Worker {
                     let Some(message) = received else {
                         return Ok(());
                     };
+                    if let Some(datagrams) = datagrams.as_ref().filter(|_| Datagrams::carries(&message)) {
+                        datagrams.send(peer_id, message).await;
+                        continue;
+                    }
                     let serialized = bincode::serialize(&message)
                         .expect("Serialization should not fail");
                     writer.write_u32(serialized.len() as u32).await?;
@@ -463,7 +489,12 @@ impl Worker {
     }
 
     async fn make_connection(&self) -> Option<WorkerConnection> {
-        let (network_in_sender, network_in_receiver) = mpsc::channel(16);
+        // Datagrams come one fragment or symbol at a time, so their connection holds more.
+        let capacity = if self.datagrams.is_some() { 1024 } else { 16 };
+        let (network_in_sender, network_in_receiver) = mpsc::channel(capacity);
+        if let Some(datagrams) = &self.datagrams {
+            datagrams.connect(self.peer_id, network_in_sender.clone());
+        }
         let (network_out_sender, network_out_receiver) = mpsc::channel(16);
         let connection = Connection {
             peer_id: self.peer_id,
@@ -476,6 +507,7 @@ impl Worker {
             receiver: network_out_receiver,
             peer_id: self.peer_id,
             metrics: self.metrics.clone(),
+            datagrams: self.datagrams.clone(),
         })
     }
 }

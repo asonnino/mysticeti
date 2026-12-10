@@ -46,6 +46,7 @@ pub async fn local_testbed(
         heartbeat_interval,
         output_dir,
         export_dag,
+        record_events,
     } = args;
 
     let exporter = output_dir.map(Exporter::new).transpose()?;
@@ -106,6 +107,7 @@ pub async fn local_testbed(
         committee_size,
         replica_parameters,
         load_generator,
+        record_events,
     };
 
     if perpetual {
@@ -177,6 +179,9 @@ pub async fn local_testbed(
             exporter.write_commit_log(&result.storages, 1, 1, None)?;
         }
         exporter.write_run_result(&result, 1, 1, None)?;
+        if !result.events.is_empty() {
+            exporter.write_events(&result.events, 1, 1, None)?;
+        }
     }
     if result.outcome == Outcome::Diverged {
         bail!("local testbed run diverged");
