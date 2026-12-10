@@ -117,12 +117,16 @@ impl Datagrams {
         }
     }
 
-    /// Read datagrams and deliver each into its sender's connection, until the socket fails.
+    /// Read datagrams and deliver each into its sender's connection, until the socket fails. A
+    /// datagram must come from the address of the peer it names; one that finds that peer's
+    /// connection full is dropped, as a packet lost, so that no peer holds up the others.
+    /// Datagrams are not authenticated beyond that: a forged fragment spoils its block until the
+    /// block is pulled whole.
     pub async fn receive(self: Arc<Self>) {
         let mut buffer = vec![0u8; MAX_DATAGRAM];
         loop {
-            let len = match self.socket.recv_from(&mut buffer).await {
-                Ok((len, _)) => len,
+            let (len, source) = match self.socket.recv_from(&mut buffer).await {
+                Ok(received) => received,
                 Err(err) => {
                     tracing::warn!("UDP receive failed: {err}");
                     return;
@@ -132,19 +136,26 @@ impl Datagrams {
                 tracing::warn!("Invalid datagram of {len} bytes");
                 continue;
             };
+            if self.peers.get(from) != Some(&source) {
+                tracing::debug!("UDP: a datagram naming {from} from {source}");
+                self.metrics.inc_udp_packets("misaddressed");
+                continue;
+            }
             if self.params.drop > 0.0 && rand::thread_rng().gen_bool(self.params.drop) {
                 self.metrics.inc_udp_packets("dropped");
                 continue;
             }
             self.metrics.inc_udp_packets("received");
             let inbox = self.inboxes.lock().unwrap().get(from).cloned().flatten();
-            let delivered = match inbox {
-                Some(inbox) => inbox.send(message).await.is_ok(),
-                None => false,
-            };
-            if !delivered {
-                tracing::debug!("UDP: no connection from {from} for a datagram");
-                self.metrics.inc_udp_packets("unrouted");
+            match inbox.map(|inbox| inbox.try_send(message)) {
+                Some(Ok(())) => {}
+                Some(Err(mpsc::error::TrySendError::Full(_))) => {
+                    self.metrics.inc_udp_packets("overflowed");
+                }
+                Some(Err(mpsc::error::TrySendError::Closed(_))) | None => {
+                    tracing::debug!("UDP: no connection from {from} for a datagram");
+                    self.metrics.inc_udp_packets("unrouted");
+                }
             }
         }
     }
@@ -243,21 +254,55 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_block_arrives_over_udp_as_its_fragments() {
+    /// Two replicas' sockets on the loopback, each knowing the other's address.
+    fn pair() -> (Arc<Datagrams>, Arc<Datagrams>) {
         let metrics = Metrics::new_for_test(2);
         let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let params = UdpParameters::default();
-        let a = Datagrams::bind(local, 0, vec![local; 2], params.clone(), metrics.clone()).unwrap();
-        let b = Datagrams::bind(local, 1, vec![local; 2], params, metrics).unwrap();
-        let addresses = vec![
+        let bind = |me| Datagrams::bind(local, me, vec![local; 2], params.clone(), metrics.clone());
+        let (a, b) = (bind(0).unwrap(), bind(1).unwrap());
+        let peers = vec![
             a.socket.local_addr().unwrap(),
             b.socket.local_addr().unwrap(),
         ];
-        let a = Arc::new(Datagrams {
-            peers: addresses,
-            ..Arc::into_inner(a).unwrap()
-        });
+        let with_peers = |d: Arc<Datagrams>| {
+            Arc::new(Datagrams {
+                peers: peers.clone(),
+                ..Arc::into_inner(d).unwrap()
+            })
+        };
+        (with_peers(a), with_peers(b))
+    }
+
+    #[tokio::test]
+    async fn a_datagram_naming_a_peer_from_another_address_is_dropped() {
+        let (a, b) = pair();
+        let (inbox, mut received) = mpsc::channel(64);
+        b.connect(0, inbox);
+        tokio::spawn(b.clone().receive());
+        // A third socket sends a datagram that names replica 0, then replica 0 sends one.
+        let forger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut forged = 0u16.to_le_bytes().to_vec();
+        forged.extend(
+            wire()
+                .serialize(&NetworkMessage::Symbols(vec![], stamp()))
+                .unwrap(),
+        );
+        forger.send_to(&forged, b.peers[1]).await.unwrap();
+        let block = sized_block(0, 3, 100);
+        a.send(1, NetworkMessage::Block(block.clone(), stamp()))
+            .await;
+        match received.recv().await.unwrap() {
+            NetworkMessage::Fragments(parts, _) => {
+                assert_eq!(parts[0].reference, *block.reference())
+            }
+            other => panic!("the forged datagram was delivered: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_block_arrives_over_udp_as_its_fragments() {
+        let (a, b) = pair();
         let (inbox, mut received) = mpsc::channel(64);
         b.connect(0, inbox);
         tokio::spawn(b.clone().receive());
