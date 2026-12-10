@@ -3,6 +3,8 @@
 
 use std::{
     borrow::Borrow,
+    cell::RefCell,
+    collections::HashMap,
     fmt::{self, Display},
     sync::Arc,
 };
@@ -39,6 +41,9 @@ pub(crate) struct BaseCommitter {
     anchor_link_size: Stake,
     pub(crate) wave: Wave,
     leader_offset: RoundNumber,
+    /// Memo of [`BaseCommitter::find_support`], keyed by the block searched from and the
+    /// slot: blocks are immutable, so the answer never changes.
+    support: RefCell<HashMap<(BlockReference, Authority, RoundNumber), Option<BlockReference>>>,
 }
 
 impl BaseCommitter {
@@ -65,7 +70,15 @@ impl BaseCommitter {
                 protocol.merged_certificates,
             ),
             leader_offset,
+            support: RefCell::default(),
         }
+    }
+
+    /// Forget the memoised supports of slots below `round`, which are no longer queried.
+    pub(crate) fn prune_below(&self, round: RoundNumber) {
+        self.support
+            .borrow_mut()
+            .retain(|&(_, _, slot_round), _| slot_round >= round);
     }
 
     #[cfg(test)]
@@ -131,6 +144,21 @@ impl BaseCommitter {
         if from.round() < round {
             return None;
         }
+        let key = (*from.reference(), author, round);
+        if let Some(support) = self.support.borrow().get(&key) {
+            return *support;
+        }
+        let support = self.search_support((author, round), from);
+        self.support.borrow_mut().insert(key, support);
+        support
+    }
+
+    /// The depth-first search behind [`BaseCommitter::find_support`].
+    fn search_support(
+        &self,
+        (author, round): (Authority, RoundNumber),
+        from: &Data<Block>,
+    ) -> Option<BlockReference> {
         for include in from.includes() {
             // Weak links may point to blocks with lower round numbers than strong links.
             if include.round() < round {

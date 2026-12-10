@@ -87,6 +87,11 @@ impl Committer {
         let highest_known_round = self.block_reader.highest_round();
         let last_decided_round = last_decided.map(|(round, _)| round).unwrap_or(0);
 
+        // Slots below the last decided one are not queried again.
+        for committer in &self.base_committers {
+            committer.prune_below(last_decided_round);
+        }
+
         // Try to decide as many leaders as possible, starting with the highest round.
         self.leaders.clear();
         for round in (last_decided_round..=highest_known_round).rev() {
