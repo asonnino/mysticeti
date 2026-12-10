@@ -79,6 +79,7 @@ impl Replica {
             StorageKind::Wal(path) => Storage::open(authority, &path, metrics.clone(), &committee)
                 .wrap_err("Failed to open replica storage")?,
             StorageKind::Ephemeral => Storage::ephemeral(authority, metrics.clone(), &committee),
+            StorageKind::Memory => Storage::in_memory(authority, metrics.clone(), &committee),
         };
 
         // Crypto: disabled if the caller asked for it (simulator mode) or if the chosen protocol

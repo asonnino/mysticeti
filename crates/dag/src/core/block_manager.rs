@@ -440,6 +440,14 @@ impl BlockManager {
         });
     }
 
+    /// The blocks of `references` held but not yet admitted.
+    pub fn held_blocks(&self, references: &[BlockReference]) -> Vec<Data<Block>> {
+        references
+            .iter()
+            .filter_map(|reference| self.blocks_pending.get(reference).cloned())
+            .collect()
+    }
+
     /// Under K-partial admission, each claimed block whose votes from a quorum are not held,
     /// with the authors of the held blocks that claim it.
     pub fn unbacked_claims(&self) -> Vec<(BlockReference, Vec<crate::authority::Authority>)> {
@@ -467,6 +475,50 @@ impl BlockManager {
             .get(reference)
             .into_iter()
             .flatten()
+    }
+
+    /// Authors that hold `reference`, nearest first, at most `limit` and none of them `own`: the
+    /// authors of the blocks waiting for it, then, under K-partial admission, those of the held
+    /// blocks waiting on those, up to `depth` levels. A block holds its references' windows when
+    /// its author builds it, so each of them held the missing block. In a sparse DAG a block may
+    /// be referenced by its author's next block alone, whose author may have crashed.
+    pub fn holders_of(
+        &self,
+        reference: &BlockReference,
+        own: crate::authority::Authority,
+        limit: usize,
+    ) -> Vec<crate::authority::Authority> {
+        let mut holders = Vec::new();
+        let mut level: Vec<BlockReference> = self.waiting_on(reference).rev().copied().collect();
+        let mut seen: HashSet<BlockReference> = level.iter().copied().collect();
+        let depth = self.kpartial.as_ref().map_or(1, |k| k.depth.max(1));
+        for _ in 0..depth {
+            for waiter in &level {
+                if waiter.authority != own && !holders.contains(&waiter.authority) {
+                    holders.push(waiter.authority);
+                    if holders.len() == limit {
+                        return holders;
+                    }
+                }
+            }
+            let Some(kpartial) = &self.kpartial else {
+                break;
+            };
+            let mut next = Vec::new();
+            for waiter in &level {
+                for dependent in kpartial.dependents.get(waiter).into_iter().flatten() {
+                    if seen.insert(*dependent) {
+                        next.push(*dependent);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            next.sort_by_key(|r| std::cmp::Reverse(*r));
+            level = next;
+        }
+        holders
     }
 
     /// The highest round of a block each author has had pending, indexed by author.

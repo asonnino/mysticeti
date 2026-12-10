@@ -24,6 +24,8 @@ pub use self::wal::{WalPosition, WalSyncer};
 pub struct Storage {
     wal_writer: WalWriter,
     reader: BlockReader,
+    /// The serialized commit batches, kept here when the WAL keeps nothing.
+    commits: Option<Vec<Vec<u8>>>,
 }
 
 impl Storage {
@@ -37,7 +39,14 @@ impl Storage {
         let (wal_writer, wal_reader) = walf(wal_file)?;
         let (reader, recovered) =
             BlockReader::open(authority, wal_reader, &wal_writer, metrics, committee);
-        Ok((Self { wal_writer, reader }, recovered))
+        Ok((
+            Self {
+                wal_writer,
+                reader,
+                commits: None,
+            },
+            recovered,
+        ))
     }
 
     /// Open an ephemeral [`Storage`] backed by an anonymous tempfile that is removed
@@ -51,7 +60,34 @@ impl Storage {
         let (wal_writer, wal_reader) = walf(file).expect("Failed to open wal");
         let (reader, recovered) =
             BlockReader::open(authority, wal_reader, &wal_writer, metrics, committee);
-        (Self { wal_writer, reader }, recovered)
+        (
+            Self {
+                wal_writer,
+                reader,
+                commits: None,
+            },
+            recovered,
+        )
+    }
+
+    /// Open a [`Storage`] that holds every block in memory and writes nothing to disk: its
+    /// state does not survive a restart. Meant for the simulator, whose replicas share blocks.
+    pub fn in_memory(
+        authority: Authority,
+        metrics: Arc<Metrics>,
+        committee: &Committee,
+    ) -> (Self, RecoveredState) {
+        let (wal_writer, wal_reader) = wal::discarding();
+        let (reader, recovered) =
+            BlockReader::open(authority, wal_reader, &wal_writer, metrics, committee);
+        (
+            Self {
+                wal_writer,
+                reader,
+                commits: Some(Vec::new()),
+            },
+            recovered,
+        )
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -71,6 +107,9 @@ impl Storage {
         self.wal_writer
             .write(WAL_ENTRY_COMMIT, &serialized)
             .expect("Write to wal has failed");
+        if let Some(kept) = &mut self.commits {
+            kept.push(serialized);
+        }
     }
 
     pub(crate) fn sync(&mut self) {
@@ -90,16 +129,20 @@ impl Storage {
     /// Stream every committed sub-dag written to this storage so far, in order.
     /// Each `WAL_ENTRY_COMMIT` entry carries a `Vec<CommitData>` (one batch per commit
     /// flush), which this iterator flattens to a single `CommitData` stream.
-    pub fn iter_commits(&self) -> impl Iterator<Item = CommitData> + '_ {
-        self.reader
-            .wal_reader()
-            .iter_until(&self.wal_writer)
-            .filter_map(|(_pos, (tag, data))| (tag == WAL_ENTRY_COMMIT).then_some(data))
-            .flat_map(|data| {
-                let batch: Vec<CommitData> = bincode::deserialize(&data)
-                    .expect("Failed to deserialize commit data from wal");
-                batch.into_iter()
-            })
+    pub fn iter_commits(&self) -> Box<dyn Iterator<Item = CommitData> + '_> {
+        fn batch(data: &[u8]) -> Vec<CommitData> {
+            bincode::deserialize(data).expect("Failed to deserialize commit data from wal")
+        }
+        match &self.commits {
+            Some(kept) => Box::new(kept.iter().flat_map(|data| batch(data))),
+            None => Box::new(
+                self.reader
+                    .wal_reader()
+                    .iter_until(&self.wal_writer)
+                    .filter_map(|(_pos, (tag, data))| (tag == WAL_ENTRY_COMMIT).then_some(data))
+                    .flat_map(|data| batch(&data)),
+            ),
+        }
     }
 
     pub(crate) fn insert_block(&mut self, block: Data<Block>) -> WalPosition {
@@ -148,6 +191,33 @@ mod tests {
         let own_blocks = reader.get_own_blocks(0, 10);
         assert_eq!(own_blocks.len(), 1);
         assert_eq!(*own_blocks[0].reference(), first_reference);
+    }
+
+    #[test]
+    fn storage_in_memory_keeps_blocks_through_cleanup_and_commits() {
+        let committee = Committee::new_test(vec![1; 4]);
+        let metrics = crate::metrics::Metrics::new_for_test(committee.len());
+        let (mut storage, _) = Storage::in_memory(Authority::default(), metrics, &committee);
+        let blocks: Vec<_> = (1..=3)
+            .map(|round| Data::new(Block::new_for_test(Authority::new(1), round, vec![])))
+            .collect();
+        for block in &blocks {
+            storage.insert_block(block.clone());
+        }
+        // A WAL-backed store would unload these and read them back; this one keeps them.
+        storage.block_reader().cleanup(3);
+        for block in &blocks {
+            let held = storage.block_reader().get_block(*block.reference());
+            assert_eq!(
+                held.as_ref().map(|b| b.reference()),
+                Some(block.reference())
+            );
+        }
+        let batch = CommitData::new_for_test(&[(0, 1), (1, 2)]);
+        storage.write_commits(&batch);
+        let commits: Vec<_> = storage.iter_commits().collect();
+        assert_eq!(commits.len(), batch.len());
+        assert_eq!(commits[1].leader, batch[1].leader);
     }
 
     #[test]

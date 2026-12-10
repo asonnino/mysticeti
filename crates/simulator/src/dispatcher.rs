@@ -77,6 +77,15 @@ impl<D: DagConsensus> CoreDispatch<SimulatorContext, D> for InlineDispatcher<D> 
         self.syncer.lock().await.core().pull_state()
     }
 
+    async fn held_blocks(&self, references: Vec<BlockReference>) -> Vec<Data<Block>> {
+        self.syncer
+            .lock()
+            .await
+            .core()
+            .block_manager()
+            .held_blocks(&references)
+    }
+
     async fn authority_connection(&self, authority: Authority, connected: bool) {
         let mut lock = self.syncer.lock().await;
         if connected {

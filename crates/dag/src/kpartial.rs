@@ -122,6 +122,37 @@ impl Graph {
     }
 }
 
+/// The depth to which each held block's window is held, exact up to its height above `lowest`,
+/// from the bottom up; `None` for a block not held.
+fn held_depths(graph: &Graph, lowest: i64) -> Vec<Option<i64>> {
+    const ALL: i64 = i64::MAX / 4;
+    let nodes = graph.reference.len();
+    let mut held_to: Vec<Option<i64>> = vec![None; nodes];
+    let mut order: Vec<u32> = (0..nodes as u32).collect();
+    order.sort_by_key(|&b| graph.round[b as usize]);
+    for &b in &order {
+        let b = b as usize;
+        if !graph.held[b] {
+            continue;
+        }
+        let mut to = if graph.below[b] {
+            graph.round[b] - lowest
+        } else {
+            ALL
+        };
+        for &r in &graph.refs[b] {
+            let down = graph.round[b] - graph.round[r as usize];
+            let via = match held_to[r as usize] {
+                Some(t) => down.saturating_add(t),
+                None => down - 1,
+            };
+            to = to.min(via);
+        }
+        held_to[b] = Some(to.min(ALL));
+    }
+    held_to
+}
+
 /// The available sub-DAG below `anchor` read on the blocks held (`AvailIn`), at and above
 /// round `rho`, if it is fetched down to `rho` (`FetchedIn`); `None` otherwise.
 ///
@@ -159,36 +190,31 @@ pub fn available(
     }
     let k = depth as i64;
     let rho = rho as i64;
+    // Every anchor point is reachable from the anchor and lies, with the window it brings, at
+    // or above `rho − K`; so when `rho` is within K rounds of the anchor and the anchor's window
+    // down to `rho − K` is held, every anchor point's window is held (fetched), and the sub-DAG
+    // at and above `rho` is what the anchor reaches there, its window to depth K included.
+    let span = anchor.round() as i64 - rho;
+    if span <= k {
+        let lowest = (rho - k).max(0);
+        let (mut graph, index) = Graph::load(block_reader, lowest as u64, anchor.round());
+        let held_to = held_depths(&graph, lowest);
+        let anchor_at = index[anchor.reference()];
+        if held_to[anchor_at as usize].is_some_and(|to| to >= k + span) {
+            return Some(
+                graph
+                    .reach(anchor_at, rho)
+                    .into_iter()
+                    .map(|(b, _)| graph.reference[b as usize])
+                    .collect(),
+            );
+        }
+    }
     // Every window read lies at or above `rho − 2K`.
     let lowest = (rho - 2 * k).max(0);
     let (mut graph, index) = Graph::load(block_reader, lowest as u64, anchor.round());
     let nodes = graph.reference.len();
-    // The depth to which each held block's window is held, exact up to its height above
-    // `lowest`, from the bottom up (blocks are numbered in increasing round).
-    const ALL: i64 = i64::MAX / 4;
-    let mut held_to: Vec<Option<i64>> = vec![None; nodes];
-    let mut order: Vec<u32> = (0..nodes as u32).collect();
-    order.sort_by_key(|&b| graph.round[b as usize]);
-    for &b in &order {
-        let b = b as usize;
-        if !graph.held[b] {
-            continue;
-        }
-        let mut to = if graph.below[b] {
-            graph.round[b] - lowest
-        } else {
-            ALL
-        };
-        for &r in &graph.refs[b] {
-            let down = graph.round[b] - graph.round[r as usize];
-            let via = match held_to[r as usize] {
-                Some(t) => down.saturating_add(t),
-                None => down - 1,
-            };
-            to = to.min(via);
-        }
-        held_to[b] = Some(to.min(ALL));
-    }
+    let held_to = held_depths(&graph, lowest);
     let window_held = |x: u32, d: i64| held_to[x as usize].is_some_and(|to| to >= d);
 
     let anchor_at = index[anchor.reference()];

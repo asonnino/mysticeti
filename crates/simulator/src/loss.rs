@@ -272,6 +272,23 @@ impl Loss {
         p > 0.0 && (0..packets).any(|_| rng.gen_bool(p.min(1.0)))
     }
 
+    /// Which of the `packets` packets of a message from `from` to `to`, sent at `time`, are
+    /// dropped, each independently.
+    pub fn lost(
+        &self,
+        from: usize,
+        to: usize,
+        time: Duration,
+        packets: u64,
+        rng: &mut impl Rng,
+    ) -> Vec<bool> {
+        let p = self.at(from, to, time, rng);
+        if p <= 0.0 {
+            return vec![false; packets as usize];
+        }
+        (0..packets).map(|_| rng.gen_bool(p.min(1.0))).collect()
+    }
+
     /// The further delay of a message sent at `time`.
     pub fn delay(&self, time: Duration, rng: &mut impl Rng) -> Duration {
         let mean = self.config.delay_at(time);
@@ -293,6 +310,10 @@ pub struct LinkLoss {
 impl LinkLoss {
     pub fn drops(&self, time: Duration, packets: u64, rng: &mut impl Rng) -> bool {
         self.loss.drops(self.from, self.to, time, packets, rng)
+    }
+
+    pub fn lost(&self, time: Duration, packets: u64, rng: &mut impl Rng) -> Vec<bool> {
+        self.loss.lost(self.from, self.to, time, packets, rng)
     }
 
     pub fn delay(&self, time: Duration, rng: &mut impl Rng) -> Duration {

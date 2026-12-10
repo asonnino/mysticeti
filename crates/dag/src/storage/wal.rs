@@ -16,18 +16,20 @@ use minibytes::Bytes;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+/// Without a file, the writer keeps nothing: it hands out positions and writes no bytes.
 pub(super) struct WalWriter {
-    file: File,
+    file: Option<File>,
     pos: u64,
 }
 
+/// Without a descriptor, the reader of a WAL that keeps nothing: it holds no entries.
 pub(super) struct WalReader {
-    fd: RawFd,
+    fd: Option<RawFd>,
     maps: Mutex<BTreeMap<u64, Bytes>>,
 }
 
 pub struct WalSyncer {
-    file: File,
+    file: Option<File>,
 }
 
 #[derive(
@@ -64,6 +66,16 @@ fn wal(path: impl AsRef<Path>) -> io::Result<(WalWriter, WalReader)> {
     make_wal(file)
 }
 
+/// A WAL that keeps nothing, for storage that holds every block in memory.
+pub(super) fn discarding() -> (WalWriter, WalReader) {
+    let writer = WalWriter { file: None, pos: 0 };
+    let reader = WalReader {
+        fd: None,
+        maps: Default::default(),
+    };
+    (writer, reader)
+}
+
 fn make_wal(file: File) -> io::Result<(WalWriter, WalReader)> {
     // todo - replace dup with File::try_clone()
     let fd = unsafe { libc::dup(file.as_raw_fd()) };
@@ -71,12 +83,12 @@ fn make_wal(file: File) -> io::Result<(WalWriter, WalReader)> {
         return Err(io::Error::last_os_error());
     }
     let reader = WalReader {
-        fd,
+        fd: Some(fd),
         maps: Default::default(),
     };
     let writer = WalWriter {
         pos: file.metadata()?.len(),
-        file,
+        file: Some(file),
     };
     Ok((writer, reader))
 }
@@ -139,6 +151,11 @@ impl WalWriter {
         let v_len = v.iter().map(|s| s.len()).sum::<usize>();
         let len = v_len as u64 + HEADER_LEN_BYTES;
         assert!(len <= MAP_SIZE, "Wal entry too big, {len} < {MAP_SIZE}");
+        let Some(file) = &mut self.file else {
+            let position = WalPosition { start: self.pos };
+            self.pos += len;
+            return Ok(position);
+        };
         let mut buffs = vec![];
         let mut written_expected = 0usize;
         tracing::trace!(
@@ -168,7 +185,7 @@ impl WalWriter {
         buffs.push(IoSlice::new(&header));
         buffs.extend_from_slice(v);
         written_expected += len as usize;
-        let written = self.file.write_vectored(&buffs)?;
+        let written = file.write_vectored(&buffs)?;
         assert_eq!(written, written_expected);
         let position = WalPosition { start: self.pos };
         self.pos += len;
@@ -176,18 +193,18 @@ impl WalWriter {
     }
 
     pub(super) fn sync(&self) -> io::Result<()> {
-        self.file.sync_data()
+        self.file.as_ref().map_or(Ok(()), File::sync_data)
     }
 
     pub(super) fn syncer(&self) -> io::Result<WalSyncer> {
-        let file = self.file.try_clone()?;
+        let file = self.file.as_ref().map(File::try_clone).transpose()?;
         Ok(WalSyncer { file })
     }
 }
 
 impl WalSyncer {
     pub fn sync(&self) -> io::Result<()> {
-        self.file.sync_data()
+        self.file.as_ref().map_or(Ok(()), File::sync_data)
     }
 }
 
@@ -213,9 +230,17 @@ impl WalReader {
         }
     }
 
+    /// Whether the WAL keeps its entries ([`discarding`] keeps none).
+    pub(super) fn keeps(&self) -> bool {
+        self.fd.is_some()
+    }
+
     fn try_read(&self, position: WalPosition) -> io::Result<Option<(Tag, Bytes)>> {
+        let Some(fd) = self.fd else {
+            return Ok(None);
+        };
         let offset = offset(position.start);
-        let bytes = self.map_offset(offset)?;
+        let bytes = self.map_offset(fd, offset)?;
         let buf_offset = (position.start - offset) as usize;
         if bytes.len() - buf_offset < HEADER_LEN_BYTES_USIZE {
             // Fewer than a header's worth of bytes remain before the map
@@ -263,7 +288,7 @@ impl WalReader {
         }
     }
 
-    fn map_offset(&self, offset: u64) -> io::Result<Bytes> {
+    fn map_offset(&self, fd: RawFd, offset: u64) -> io::Result<Bytes> {
         let mut maps = self.maps.lock();
         let bytes = match maps.entry(offset) {
             Entry::Vacant(va) => {
@@ -271,7 +296,7 @@ impl WalReader {
                     MmapOptions::new()
                         .offset(offset)
                         .len(MAP_SIZE as usize)
-                        .map(self.fd)?
+                        .map(fd)?
                 };
                 va.insert(mmap.into())
             }
@@ -352,8 +377,11 @@ impl WalPosition {
 
 impl Drop for WalReader {
     fn drop(&mut self) {
+        let Some(fd) = self.fd else {
+            return;
+        };
         unsafe {
-            if libc::close(self.fd) != 0 {
+            if libc::close(fd) != 0 {
                 #[allow(clippy::unnecessary_literal_unwrap)]
                 Err::<(), _>(io::Error::last_os_error()).expect("Failed to close wal fd");
             }

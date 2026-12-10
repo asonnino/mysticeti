@@ -20,6 +20,8 @@ pub enum StorageKind {
     Wal(PathBuf),
     /// Temporary persistent store. Intended for simulation and tests.
     Ephemeral,
+    /// Every block held in memory, nothing on disk; lost on a restart. For the simulator.
+    Memory,
 }
 
 /// Assembles a [`Replica`]. The caller picks the execution context

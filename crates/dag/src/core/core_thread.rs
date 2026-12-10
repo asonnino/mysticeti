@@ -26,6 +26,12 @@ pub trait CoreDispatch<C: Ctx, D: DagConsensus>: Send + Sync {
 
     fn pull_state(&self) -> impl Future<Output = PullState> + Send + '_;
 
+    /// The blocks of `references` held but not yet admitted (K-partial admission).
+    fn held_blocks(
+        &self,
+        references: Vec<BlockReference>,
+    ) -> impl Future<Output = Vec<Data<Block>>> + Send + '_;
+
     fn authority_connection(
         &self,
         authority: Authority,
@@ -41,6 +47,7 @@ enum CoreThreadCommand {
     Cleanup(oneshot::Sender<()>),
     GetMissing(oneshot::Sender<Vec<HashSet<BlockReference>>>),
     PullState(oneshot::Sender<PullState>),
+    HeldBlocks(Vec<BlockReference>, oneshot::Sender<Vec<Data<Block>>>),
     ConnectionEstablished(Authority, oneshot::Sender<()>),
     ConnectionDropped(Authority, oneshot::Sender<()>),
 }
@@ -113,6 +120,13 @@ impl<C: Ctx, D: DagConsensus> CoreDispatch<C, D> for ThreadedDispatcher<C, D> {
         rx.await.expect("core thread is not expected to stop")
     }
 
+    async fn held_blocks(&self, references: Vec<BlockReference>) -> Vec<Data<Block>> {
+        let (tx, rx) = oneshot::channel();
+        self.send(CoreThreadCommand::HeldBlocks(references, tx))
+            .await;
+        rx.await.expect("core thread is not expected to stop")
+    }
+
     async fn authority_connection(&self, authority: Authority, connected: bool) {
         let (tx, rx) = oneshot::channel();
         let command = if connected {
@@ -164,6 +178,10 @@ impl<C: Ctx, D: DagConsensus> CoreThread<C, D> {
                 }
                 CoreThreadCommand::PullState(sender) => {
                     sender.send(self.syncer.core().pull_state()).ok();
+                }
+                CoreThreadCommand::HeldBlocks(references, sender) => {
+                    let held = self.syncer.core().block_manager().held_blocks(&references);
+                    sender.send(held).ok();
                 }
                 CoreThreadCommand::ConnectionEstablished(authority, sender) => {
                     self.syncer.connect_authority(authority);

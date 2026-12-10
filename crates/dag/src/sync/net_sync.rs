@@ -8,6 +8,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::{
     authority::Authority,
+    block::RoundNumber,
     committee::Committee,
     committee::Stake,
     config::{AdaptivePull, Design, SyncParameters},
@@ -23,6 +24,7 @@ use crate::{
     metrics::{MessageKind, Metrics},
     storage::BlockReader,
     sync::{
+        fragments::{Inserted, Reassembly},
         network::{Connection, Network, NetworkMessage},
         queueing::QueueingMonitor,
         synchronizer::{BlockDisseminator, BlockFetcher, Request, SynchronizerParameters},
@@ -31,6 +33,18 @@ use crate::{
 
 /// The maximum number of blocks that can be requested in a single message.
 pub const MAXIMUM_BLOCK_REQUEST: usize = 10;
+
+/// The maximum number of fragments of one block that can be requested in a single message.
+pub const MAXIMUM_FRAGMENT_REQUEST: usize = 1024;
+
+/// A block its author sent within this of building it, by the author's clock, is fresh: a block
+/// of the author's stream, or one pulled as early, which serves as well.
+const FRESH: Duration = Duration::from_millis(100);
+
+/// Whether `block`, sent at `sent_at` by its author, is fresh ([`FRESH`]).
+fn fresh(block: &crate::block::Block, sent_at: Duration) -> bool {
+    sent_at.saturating_sub(block.timestamp()) < FRESH
+}
 
 pub struct NetworkSyncer<C: Ctx, D: DagConsensus> {
     inner: Arc<NetworkSyncerInner<C, D>>,
@@ -49,9 +63,11 @@ pub struct NetworkSyncerInner<C: Ctx, D: DagConsensus> {
     round_timeout: Duration,
     pub(crate) sync: SyncParameters,
     /// The shape of the DAG, which `Block::verify` checks.
-    design: Design,
+    pub(crate) design: Design,
     /// The queueing delay of the blocks that arrive, for the pull's congestion control.
     pub(crate) queueing: QueueingMonitor,
+    /// The blocks held in part, whose missing fragments the pull asks for.
+    pub(crate) fragments: std::sync::Mutex<Reassembly>,
     stop: mpsc::Sender<()>,
 }
 
@@ -109,6 +125,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                 ),
             ),
             sync,
+            fragments: Default::default(),
             stop: stop_sender.clone(),
         });
         let block_fetcher = Arc::new(BlockFetcher::start(
@@ -229,13 +246,40 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
 
         let peer = id;
         let resubscribe = inner.sync.resubscribe_ms.map(Duration::from_millis);
+        // Under the K-partial designs a peer streams a subscriber far behind its recent blocks
+        // first; the history it skipped, above `last_seen` and below the first of its blocks
+        // that arrives, is asked for once this replica has built at that round.
+        let kpartial = !inner.design.is_stock() && inner.sync.stream_backlog;
+        let mut first_from_peer: Option<RoundNumber> = None;
+        let mut history_asked = !kpartial;
+        // When a fresh block of the peer's own last arrived from it, or the last subscribe was
+        // sent. Other messages do not count: a peer that lost the subscribe still sends requests
+        // and answers pulls.
+        let mut heard = C::timestamp_utc();
         loop {
+            if !history_asked && let Some(first) = first_from_peer {
+                if first <= last_seen + 1 {
+                    history_asked = true;
+                } else if inner
+                    .block_reader
+                    .last_own_block_ref()
+                    .is_some_and(|own| own.round >= first)
+                {
+                    let request = NetworkMessage::RequestOwnRange(last_seen, first - 1);
+                    if let Ok(permit) = connection.sender.try_reserve() {
+                        metrics.observe_message_sent(MessageKind::Subscribe, &request);
+                        permit.send(request);
+                        history_asked = true;
+                    }
+                }
+            }
             let message = match resubscribe {
                 None => inner.recv_or_stopped(&mut connection.receiver).await,
-                // Nothing from the peer for a while: the subscription may have been lost.
+                // No fresh block of the peer's own for a while: the subscription may have been lost.
                 Some(quiet) => ctx_select! { C;
                     message = inner.recv_or_stopped(&mut connection.receiver) => message,
-                    _ = C::sleep(quiet) => {
+                    _ = C::sleep((heard + quiet).saturating_sub(C::timestamp_utc())) => {
+                        heard = C::timestamp_utc();
                         let last_seen = inner.block_reader.last_seen_by_authority(peer);
                         let subscribe = NetworkMessage::SubscribeOwnFrom(last_seen);
                         // Never wait here: a full link is not quiet, and waiting would stop
@@ -257,8 +301,19 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                 NetworkMessage::SubscribeOwnFrom(round) => {
                     disseminator.disseminate_own_blocks(round).await
                 }
+                NetworkMessage::RequestOwnRange(from, until) => {
+                    disseminator.stream_history(from, until).await
+                }
                 NetworkMessage::Block(block, sent_at) => {
                     tracing::debug!("Received {} from {}", block.reference(), peer);
+                    if block.author() == peer {
+                        if fresh(&block, sent_at) {
+                            heard = C::timestamp_utc();
+                        }
+                        if first_from_peer.is_none() {
+                            first_from_peer = Some(block.round());
+                        }
+                    }
                     if inner
                         .sync
                         .pull
@@ -282,7 +337,75 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                         // Terminate connection upon receiving incorrect block.
                         break;
                     }
+                    inner.fragments().remove(block.reference());
                     inner.syncer.add_blocks(vec![block]).await;
+                }
+                NetworkMessage::Fragments(fragments, sent_at) => {
+                    if fragments
+                        .first()
+                        .is_some_and(|f| f.reference.authority == peer)
+                        && inner
+                            .sync
+                            .pull
+                            .as_ref()
+                            .is_some_and(|p| p.adaptive.is_some())
+                    {
+                        inner.queueing.observe(peer, C::timestamp_utc(), sent_at);
+                    }
+                    let mut complete = Vec::new();
+                    {
+                        let mut reassembly = inner.fragments();
+                        for fragment in fragments {
+                            if inner.block_reader.block_exists(fragment.reference) {
+                                continue;
+                            }
+                            let reference = fragment.reference;
+                            match reassembly.insert(fragment, peer) {
+                                Inserted::Complete(block) => complete.push(block),
+                                Inserted::Partial => {}
+                                Inserted::Rejected => {
+                                    tracing::warn!("Rejected the fragments of {reference}")
+                                }
+                            }
+                        }
+                    }
+                    // A block put together from fragments of several senders: an incorrect one
+                    // is dropped, without blaming the last sender.
+                    complete.retain(|block| {
+                        let verified = block.verify(
+                            &inner.committee,
+                            inner.quorum_threshold,
+                            &inner.crypto,
+                            inner.design,
+                        );
+                        if let Err(e) = &verified {
+                            tracing::warn!(
+                                "Rejected reassembled block {}: {e:?}",
+                                block.reference()
+                            );
+                        }
+                        verified.is_ok()
+                    });
+                    if complete
+                        .iter()
+                        .any(|block| block.author() == peer && fresh(block, sent_at))
+                    {
+                        heard = C::timestamp_utc();
+                    }
+                    if !complete.is_empty() {
+                        inner.syncer.add_blocks(complete).await;
+                    }
+                }
+                NetworkMessage::RequestFragments(reference, indices) => {
+                    if indices.len() > MAXIMUM_FRAGMENT_REQUEST {
+                        break;
+                    }
+                    if disseminator
+                        .request_blocks(peer, Request::Fragments(reference, indices))
+                        .is_none()
+                    {
+                        break;
+                    }
                 }
                 NetworkMessage::RequestBlocks(references) => {
                     if references.len() > MAXIMUM_BLOCK_REQUEST {
@@ -367,6 +490,10 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
 }
 
 impl<C: Ctx, D: DagConsensus> NetworkSyncerInner<C, D> {
+    pub(crate) fn fragments(&self) -> std::sync::MutexGuard<'_, Reassembly> {
+        self.fragments.lock().expect("reassembly poisoned")
+    }
+
     // Returns None either if channel is closed or NetworkSyncerInner receives stop signal
     async fn recv_or_stopped<T>(&self, channel: &mut mpsc::Receiver<T>) -> Option<T> {
         ctx_select! { C;

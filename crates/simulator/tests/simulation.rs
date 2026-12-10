@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::HashMap,
     num::{NonZeroU64, NonZeroUsize},
     ops::Range,
     path::PathBuf,
@@ -1024,4 +1025,180 @@ fn the_kpartial_designs_repeat_on_the_same_seed() {
     let second = SimulationRunner::new(config()).run().unwrap();
     assert_eq!(first.outcome, Outcome::Pass);
     assert!(first.events == second.events, "two runs on one seed differ");
+}
+
+#[test]
+fn a_dag_with_f_consecutive_crashed_keeps_building() {
+    // At n = 50, f nodes with consecutive indices crash (f = 16 for Mysticeti, 9 for Blue Bottle),
+    // so round robin skips f leaders in a row, more than D = 6: a test of safety and liveness only,
+    // left out of the performance comparison (negligible probability). For Blue Bottle the 41 live
+    // nodes are exactly a quorum, so each needs every live node's blocks. A block a crashed node
+    // built just before crashing reached some nodes only; in a sparse DAG it is referenced by its
+    // author's next block alone, so the pull must find other holders, and they must answer from
+    // blocks held but not admitted.
+    for (protocol, f) in [
+        ("mysticeti", 16u64),
+        ("blue-bottle-partially-synchronous", 9),
+    ] {
+        let crashes: Vec<String> = (1..=f)
+            .map(|node| format!("{{node: {node}, at_secs: 1.0}}"))
+            .collect();
+        let config: SimulationConfig = serde_yaml::from_str(&format!(
+            indoc! {"
+            committee_size: 50
+            duration_secs: 10
+            rng_seed: 1
+            record_events: true
+            replica_parameters:
+              consensus: {{protocol: {}, leader_count: 1}}
+              dag:
+                build: reactive
+                design: {{kpartial: {{depth: 6, sparse: true}}}}
+                sync: {{stream_backlog: true, resubscribe_ms: 1000, pull: {{timer_ms: 100, adaptive: {{}}}}}}
+            load_generator: {{load: 100, transaction_size: 512, initial_delay: 0s}}
+            uplink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
+            downlink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
+            loss: {{packet_loss: 0.001}}
+            crashes: [{}]
+        "},
+            protocol,
+            crashes.join(", ")
+        ))
+        .unwrap();
+        let result = SimulationRunner::new(config).run().unwrap();
+        // Pass: the committed prefixes agree.
+        assert_eq!(result.outcome, Outcome::Pass, "{protocol}");
+        let highest = result
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Built { block, .. } => Some(block.round),
+                _ => None,
+            })
+            .max()
+            .unwrap();
+        // About 30 rounds in 10 s; the stall of the pull stopped them at round 9.
+        assert!(
+            highest > 20,
+            "{protocol}: the nodes stopped at round {highest}"
+        );
+        // Every live node outputs a leader above the run of crashed leaders (rounds 1 to f).
+        for node in (0..50u64).filter(|node| !(1..=f).contains(node)) {
+            assert!(
+                result.events.iter().any(|event| matches!(event,
+                    Event::Output { node: n, leader, .. }
+                        if n.index() as u64 == node && leader.round > f + 2)),
+                "{protocol}: node {node} outputs no leader above round {}",
+                f + 2
+            );
+        }
+    }
+}
+
+#[test]
+fn a_lossy_receiver_completes_blocks_from_fragments_and_keeps_up() {
+    // Node 3 loses 20% of the packets it receives: a block of four packets or more reaches it
+    // whole less than half the time. It keeps the fragments that arrive and asks for the rest,
+    // so it admits blocks in about a round trip and builds most rounds.
+    let config: SimulationConfig = serde_yaml::from_str(indoc! {"
+        committee_size: 10
+        duration_secs: 10
+        rng_seed: 1
+        record_events: true
+        replica_parameters:
+          consensus: {protocol: mysticeti, leader_count: 1}
+          dag:
+            build: reactive
+            design: {kpartial: {depth: 6, sparse: true}}
+            sync: {stream_backlog: true, resubscribe_ms: 1000, pull: {timer_ms: 100, adaptive: {}}}
+        load_generator: {load: 400, transaction_size: 512, initial_delay: 0s}
+        uplink: {rate_mbps: 1000, buffer_bytes: 4000000}
+        downlink: {rate_mbps: 1000, buffer_bytes: 4000000}
+        loss: {packet_loss: 0.001, nodes: [{node: 3, receiver: 0.2}]}
+    "})
+    .unwrap();
+    let result = SimulationRunner::new(config).run().unwrap();
+    assert_eq!(result.outcome, Outcome::Pass);
+    let built = |node: u64| -> Vec<u64> {
+        result
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Built { node: n, block, .. } if n.index() as u64 == node => {
+                    Some(block.round)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let highest = built(0).into_iter().max().unwrap();
+    let lossy = built(3).len() as u64;
+    assert!(
+        2 * lossy > highest,
+        "node 3 built {lossy} blocks; the others reached round {highest}"
+    );
+}
+
+#[test]
+fn a_subscription_lost_to_a_lossy_receiver_is_renewed() {
+    // Node 3 loses half the packets it receives, the subscribes of its peers among them. It
+    // still sends them requests, so a link from it is never quiet; a peer renews its
+    // subscription when none of node 3's own blocks has arrived for a while, and then
+    // receives node 3's blocks as they are built.
+    let config: SimulationConfig = serde_yaml::from_str(indoc! {"
+        committee_size: 10
+        duration_secs: 10
+        rng_seed: 1
+        record_events: true
+        replica_parameters:
+          consensus: {protocol: mysticeti, leader_count: 1}
+          dag:
+            build: reactive
+            design: {kpartial: {depth: 6, sparse: true}}
+            sync: {stream_backlog: true, resubscribe_ms: 1000, pull: {timer_ms: 100, adaptive: {}}}
+        load_generator: {load: 100, transaction_size: 512, initial_delay: 0s}
+        uplink: {rate_mbps: 1000, buffer_bytes: 4000000}
+        downlink: {rate_mbps: 1000, buffer_bytes: 4000000}
+        loss: {packet_loss: 0.001, nodes: [{node: 3, receiver: 0.5}]}
+    "})
+    .unwrap();
+    let result = SimulationRunner::new(config).run().unwrap();
+    assert_eq!(result.outcome, Outcome::Pass);
+    let mut built = HashMap::new();
+    let mut delays: HashMap<u64, Vec<u64>> = HashMap::new();
+    for event in &result.events {
+        match event {
+            Event::Built { block, time_ns, .. } if block.author == Authority::new(3) => {
+                built.insert(block.round, *time_ns);
+            }
+            Event::Admitted {
+                node,
+                block,
+                time_ns,
+            } if block.author == Authority::new(3) && *time_ns > 3_000_000_000 => {
+                if let Some(at) = built.get(&block.round) {
+                    delays
+                        .entry(node.index() as u64)
+                        .or_default()
+                        .push(time_ns - at);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(delays.len(), 9, "every other node admits node 3's blocks");
+    let mut medians: Vec<(u64, u64)> = delays
+        .into_iter()
+        .map(|(node, mut delay)| {
+            delay.sort();
+            (node, delay[delay.len() / 2] / 1_000_000)
+        })
+        .collect();
+    medians.sort();
+    for (node, median) in medians {
+        assert!(
+            median < 200,
+            "node {node} admits node 3's blocks {median} ms late"
+        );
+    }
 }

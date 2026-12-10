@@ -26,6 +26,7 @@ use crate::{
     block::{Block, BlockReference, RoundNumber},
     data::Data,
     metrics::{Metrics, print_network_address_table},
+    sync::fragments::Fragment,
 };
 
 const PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -39,9 +40,17 @@ pub enum NetworkMessage {
     RequestBlocks(Vec<BlockReference>),
     /// Indicate that a requested block is not found.
     BlockNotFound(Vec<BlockReference>),
+    /// Request the receiver's own blocks above the first round up to the second, beside its
+    /// live stream: the history a subscriber skipped to catch up first (K-partial designs).
+    RequestOwnRange(RoundNumber, RoundNumber),
     /// Request the blocks one round above each of a few claimed leader blocks that reference it
     /// (its votes), which back a claim for it (K-partial sparse design).
     RequestVotes(Vec<BlockReference>),
+    /// Fragments of one block, with their sender's clock when it sent them: the part of a block
+    /// that arrived over a datagram transport, or the fragments a request asked for.
+    Fragments(Vec<Fragment>, Duration),
+    /// Request the fragments of a block held in part that the requester lacks.
+    RequestFragments(BlockReference, Vec<u16>),
 }
 
 pub struct Network {

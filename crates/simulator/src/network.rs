@@ -19,15 +19,76 @@ use super::uplink::{DownlinkConfig, Uplink, UplinkConfig};
 use consensus::leader::LeaderElection;
 use dag::committee::Committee;
 use dag::context::Ctx;
-use dag::sync::network::{Connection, Network, NetworkMessage};
+use dag::sync::{
+    fragments,
+    network::{Connection, Network, NetworkMessage},
+};
 
 /// Most messages a link holds in flight before it stops taking new ones.
 const MAX_IN_FLIGHT: usize = 1024;
 
-/// The encoded size of a message, in bytes.
+/// The encoded size of a message, in bytes: a block, alone or in part, as its fragments.
 fn message_bytes(message: &NetworkMessage) -> u64 {
-    bincode::serialized_size(message).unwrap_or(0)
+    match message {
+        NetworkMessage::Block(block, _) => fragments::wire_bytes(block.serialized_bytes().len()),
+        NetworkMessage::Fragments(parts, _) => parts
+            .iter()
+            .map(|f| (fragments::FRAGMENT_HEADER + f.bytes.len()) as u64)
+            .sum(),
+        _ => bincode::serialized_size(message).unwrap_or(0),
+    }
 }
+
+/// How a message that carries a block travels over a datagram transport: one packet per
+/// fragment, those that arrive delivered as [`NetworkMessage::Fragments`].
+pub struct Split<T> {
+    /// The packets of a message cut into fragments; `None` for any other message.
+    pub fragments: fn(&T) -> Option<u64>,
+    /// What of a message arrives, given which of its fragments are lost (not all of them).
+    pub keep: fn(T, &[bool]) -> T,
+}
+
+// By hand: a derive would ask `T: Copy`.
+impl<T> Clone for Split<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Split<T> {}
+
+fn message_fragments(message: &NetworkMessage) -> Option<u64> {
+    match message {
+        NetworkMessage::Block(block, _) => {
+            Some(fragments::count(block.serialized_bytes().len()) as u64)
+        }
+        NetworkMessage::Fragments(parts, _) => Some(parts.len() as u64),
+        _ => None,
+    }
+}
+
+fn keep_fragments(message: NetworkMessage, lost: &[bool]) -> NetworkMessage {
+    match message {
+        NetworkMessage::Block(block, sent_at) => {
+            NetworkMessage::Fragments(fragments::split(&block, |i| !lost[i as usize]), sent_at)
+        }
+        NetworkMessage::Fragments(parts, sent_at) => NetworkMessage::Fragments(
+            parts
+                .into_iter()
+                .zip(lost)
+                .filter(|(_, lost)| !**lost)
+                .map(|(part, _)| part)
+                .collect(),
+            sent_at,
+        ),
+        other => other,
+    }
+}
+
+const BLOCK_FRAGMENTS: Split<NetworkMessage> = Split {
+    fragments: message_fragments,
+    keep: keep_fragments,
+};
 
 pub struct SimulatedNetwork {
     senders: Vec<mpsc::Sender<Connection>>,
@@ -172,6 +233,7 @@ impl SimulatedNetwork {
             self.downlinks[a].clone(),
             self.link_loss(b, a),
             message_bytes,
+            Some(BLOCK_FRAGMENTS),
         );
         let (b_sender, b_receiver) = Self::latency_channel(
             link(a, b),
@@ -179,6 +241,7 @@ impl SimulatedNetwork {
             self.downlinks[b].clone(),
             self.link_loss(a, b),
             message_bytes,
+            Some(BLOCK_FRAGMENTS),
         );
         let (a_inbound, b_inbound) = (a_sender.clone(), b_sender.clone());
         let a_connection = Connection {
@@ -249,13 +312,15 @@ impl SimulatedNetwork {
     /// arrival over all the links into it. Without `loss` the link is FIFO: a message due before
     /// its predecessor waits behind it. With `loss` it carries datagrams: a message whose
     /// packets are not all delivered, or that finds the downlink's buffer full, is lost, and
-    /// messages arrive in the order of their own delivery times.
+    /// messages arrive in the order of their own delivery times; except that a message `split`
+    /// cuts into fragments, one per packet, delivers those that arrive, at the last arrival.
     fn latency_channel<T: Send + 'static + Debug>(
         link: LinkLatency,
         uplink: Arc<Uplink>,
         downlink: Arc<Uplink>,
         loss: Option<LinkLoss>,
         size: fn(&T) -> u64,
+        split: Option<Split<T>>,
     ) -> (mpsc::Sender<T>, mpsc::Receiver<T>) {
         let (buf_sender, mut buf_receiver) = mpsc::channel(16);
         let (sender, receiver) = mpsc::channel(16);
@@ -319,7 +384,8 @@ impl SimulatedNetwork {
                             continue;
                         };
                         let now = SimulatorContext::time();
-                        let bytes = size(&message);
+                        let mut bytes = size(&message);
+                        let mut message = message;
                         let departure = uplink.send(now, bytes);
                         let latency = SimulatorContext::with_rng(|rng| link.sample(rng));
                         let mut due = departure + latency;
@@ -329,9 +395,29 @@ impl SimulatedNetwork {
                                 last_due = due;
                             }
                             Some(loss) => {
-                                let packets = uplink.packets(bytes);
-                                if SimulatorContext::with_rng(|rng| loss.drops(now, packets, rng)) {
-                                    continue;
+                                match split.and_then(|split| {
+                                    (split.fragments)(&message).map(|count| (split, count))
+                                }) {
+                                    Some((split, count)) => {
+                                        let lost = SimulatorContext::with_rng(|rng| {
+                                            loss.lost(now, count, rng)
+                                        });
+                                        if lost.iter().all(|lost| *lost) {
+                                            continue;
+                                        }
+                                        if lost.iter().any(|lost| *lost) {
+                                            message = (split.keep)(message, &lost);
+                                            bytes = size(&message);
+                                        }
+                                    }
+                                    None => {
+                                        let packets = uplink.packets(bytes);
+                                        if SimulatorContext::with_rng(|rng| {
+                                            loss.drops(now, packets, rng)
+                                        }) {
+                                            continue;
+                                        }
+                                    }
                                 }
                                 due += SimulatorContext::with_rng(|rng| loss.delay(now, rng));
                             }
@@ -393,6 +479,68 @@ mod tests {
     }
 
     #[test]
+    fn a_block_over_a_lossy_link_arrives_as_the_fragments_not_lost() {
+        use dag::{
+            authority::Authority,
+            block::{Block, BlockReference},
+            data::Data,
+            sync::{
+                fragments::{self, Inserted, Reassembly},
+                network::NetworkMessage,
+            },
+        };
+        run(async {
+            let includes = (0..200)
+                .map(|i| BlockReference::new_test(i % 50, 2))
+                .collect();
+            let block = Data::new(Block::new_for_test(Authority::new(1), 3, includes));
+            let count = fragments::count(block.serialized_bytes().len());
+            assert!(count >= 6);
+            let (sender, mut receiver) = SimulatedNetwork::latency_channel(
+                constant(Duration::from_millis(10)),
+                unlimited(),
+                unlimited(),
+                Some(LinkLoss {
+                    loss: Arc::new(Loss::new(LossConfig::new(0.3), 2)),
+                    from: 0,
+                    to: 1,
+                }),
+                super::message_bytes,
+                Some(super::BLOCK_FRAGMENTS),
+            );
+            let (mut whole, mut partial) = (0, 0);
+            let mut reassembly = Reassembly::default();
+            for _ in 0..50 {
+                sender
+                    .send(NetworkMessage::Block(block.clone(), Duration::ZERO))
+                    .await
+                    .unwrap();
+            }
+            drop(sender);
+            while let Some(message) = receiver.recv().await {
+                match message {
+                    NetworkMessage::Block(..) => whole += 1,
+                    NetworkMessage::Fragments(parts, _) => {
+                        partial += 1;
+                        assert!(!parts.is_empty() && parts.len() < count as usize);
+                        for part in parts {
+                            if let Inserted::Complete(b) =
+                                reassembly.insert(part, Authority::new(0))
+                            {
+                                assert_eq!(b.reference(), block.reference());
+                            }
+                        }
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            // At 30% loss per packet a block of six packets or more rarely arrives whole, and
+            // never with none lost in all 50 sends.
+            assert!(partial > 40, "{whole} whole, {partial} in part");
+        });
+    }
+
+    #[test]
     fn a_message_arrives_after_its_transmission_and_the_latency() {
         run(async {
             let config = UplinkConfig::new(8.0); // one byte per microsecond
@@ -405,6 +553,7 @@ mod tests {
                 unlimited(),
                 None,
                 ten_kb,
+                None,
             );
             let sent_at = SimulatorContext::time();
             sender.send(sent_at).await.unwrap();
@@ -427,6 +576,7 @@ mod tests {
                 unlimited(),
                 None,
                 ten_kb,
+                None,
             );
             let (to_b, mut at_b) = SimulatedNetwork::latency_channel(
                 constant(latency),
@@ -434,6 +584,7 @@ mod tests {
                 unlimited(),
                 None,
                 ten_kb,
+                None,
             );
             let sent_at = SimulatorContext::time();
             to_a.send(sent_at).await.unwrap();
@@ -461,6 +612,7 @@ mod tests {
                     downlink.clone(),
                     None,
                     ten_kb,
+                    None,
                 )
             };
             let ((from_a, mut at_a), (from_b, mut at_b)) = (channel(), channel());
@@ -495,6 +647,7 @@ mod tests {
                     to: 1,
                 }),
                 ten_kb,
+                None,
             );
             for _ in 0..10 {
                 sender.send(SimulatorContext::time()).await.unwrap();
@@ -525,6 +678,7 @@ mod tests {
                 unlimited(),
                 Some(loss),
                 |_| 0,
+                None,
             );
             let total = 1000u64;
             SimulatorContext::spawn(async move {
@@ -550,8 +704,14 @@ mod tests {
     fn a_link_without_loss_keeps_the_order_despite_jitter() {
         run(async {
             let link = LinkLatency::new(Duration::ZERO, Duration::ZERO..Duration::from_millis(100));
-            let (sender, mut receiver) =
-                SimulatedNetwork::latency_channel(link, unlimited(), unlimited(), None, |_| 0);
+            let (sender, mut receiver) = SimulatedNetwork::latency_channel(
+                link,
+                unlimited(),
+                unlimited(),
+                None,
+                |_| 0,
+                None,
+            );
             SimulatorContext::spawn(async move {
                 for message in 0..200u64 {
                     sender.send(message).await.unwrap();
@@ -578,6 +738,7 @@ mod tests {
                 unlimited(),
                 None,
                 ten_kb,
+                None,
             );
             let total = 30;
             let accepted = Arc::new(AtomicUsize::new(0));
@@ -612,6 +773,7 @@ mod tests {
                 unlimited(),
                 None,
                 |_| 0,
+                None,
             );
             // Ten messages, 10 ms apart: far faster than one per latency. The sender is
             // dropped with messages still in flight, which must be delivered all the same.
@@ -636,8 +798,14 @@ mod tests {
         run(async {
             let jitter = Duration::ZERO..Duration::from_millis(100);
             let link = LinkLatency::new(Duration::ZERO, jitter);
-            let (sender, mut receiver) =
-                SimulatedNetwork::latency_channel(link, unlimited(), unlimited(), None, |_| 0);
+            let (sender, mut receiver) = SimulatedNetwork::latency_channel(
+                link,
+                unlimited(),
+                unlimited(),
+                None,
+                |_| 0,
+                None,
+            );
             SimulatorContext::spawn(async move {
                 for message in 0..100 {
                     sender.send(message).await.unwrap();
@@ -659,6 +827,7 @@ mod tests {
                 unlimited(),
                 None,
                 |_| 0,
+                None,
             );
             let mut accepted = 0;
             while sender.try_send(accepted).is_ok() {
@@ -685,6 +854,7 @@ mod tests {
                 unlimited(),
                 None,
                 |_| 0,
+                None,
             );
             let sent = Arc::new(AtomicUsize::new(0));
             let counter = sent.clone();

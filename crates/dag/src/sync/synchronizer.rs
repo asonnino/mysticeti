@@ -13,11 +13,13 @@ use tokio::sync::mpsc;
 use crate::{
     authority::Authority,
     block::{BlockReference, RoundNumber},
+    config::Design,
     consensus::DagConsensus,
     context::{Ctx, ctx_select},
     core::core_thread::CoreDispatch,
     metrics::{MessageKind, Metrics, SyncRequestFulfilled},
     sync::{
+        fragments,
         net_sync::{self, NetworkSyncerInner},
         network::NetworkMessage,
         pull_control::PullControl,
@@ -51,6 +53,9 @@ pub struct BlockDisseminator<C: Ctx, D: DagConsensus> {
     sender: mpsc::Sender<NetworkMessage>,
     inner: Arc<NetworkSyncerInner<C, D>>,
     own_blocks: Option<C::JoinHandle<Option<()>>>,
+    /// Under the K-partial designs, the stream of the subscriber's older backlog, sent beside
+    /// the recent blocks (see [`Self::disseminate_own_blocks`]).
+    own_history: Option<C::JoinHandle<Option<()>>>,
     other_blocks: Vec<C::JoinHandle<Option<()>>>,
     /// The queue of the peer's requests, and the task that answers them.
     responder: Option<Responder<C>>,
@@ -66,6 +71,8 @@ type Responder<C> = (mpsc::Sender<Request>, <C as Ctx>::JoinHandle<Option<()>>);
 pub enum Request {
     Blocks(Vec<BlockReference>),
     Votes(Vec<BlockReference>),
+    /// The fragments of one block, by index.
+    Fragments(BlockReference, Vec<u16>),
 }
 
 /// Most requests from one peer queued for an answer; a request beyond them is dropped, and the
@@ -83,6 +90,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             sender,
             inner,
             own_blocks: None,
+            own_history: None,
             other_blocks: Vec::new(),
             responder: None,
             parameters,
@@ -93,6 +101,10 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
     pub async fn shutdown(mut self) {
         let mut waiters = Vec::with_capacity(1 + self.other_blocks.len());
         if let Some(handle) = self.own_blocks.take() {
+            C::abort(&handle);
+            waiters.push(handle);
+        }
+        if let Some(handle) = self.own_history.take() {
             C::abort(&handle);
             waiters.push(handle);
         }
@@ -152,6 +164,32 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                     }
                     continue;
                 }
+                Request::Fragments(reference, indices) => {
+                    let block = match inner.block_reader.get_block(reference) {
+                        Some(block) => Some(block),
+                        None if !inner.design.is_stock() => inner
+                            .syncer
+                            .held_blocks(vec![reference])
+                            .await
+                            .into_iter()
+                            .next(),
+                        None => None,
+                    };
+                    let message = match block {
+                        Some(block) => {
+                            let fragments = fragments::split(&block, |i| indices.contains(&i));
+                            NetworkMessage::Fragments(fragments, C::timestamp_utc())
+                        }
+                        None => NetworkMessage::BlockNotFound(vec![reference]),
+                    };
+                    let kind = match message {
+                        NetworkMessage::Fragments(..) => MessageKind::Response,
+                        _ => MessageKind::NotFound,
+                    };
+                    metrics.observe_message_sent(kind, &message);
+                    sender.send(message).await.ok()?;
+                    continue;
+                }
             };
             let mut missing = Vec::new();
             for reference in references {
@@ -167,6 +205,17 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                 }
                 metrics.inc_block_sync_requests_received(peer, SyncRequestFulfilled::from(found));
             }
+            // Under K-partial admission a block may be held long before it is admitted (its
+            // author's chain may have a hole below): answer with those too.
+            if !inner.design.is_stock() && !missing.is_empty() {
+                let held = inner.syncer.held_blocks(missing.clone()).await;
+                missing.retain(|reference| !held.iter().any(|b| b.reference() == reference));
+                for block in held {
+                    let message = NetworkMessage::Block(block, C::timestamp_utc());
+                    metrics.observe_message_sent(MessageKind::Response, &message);
+                    sender.send(message).await.ok()?
+                }
+            }
             let message = NetworkMessage::BlockNotFound(missing);
             metrics.observe_message_sent(MessageKind::NotFound, &message);
             sender.send(message).await.ok()?;
@@ -174,21 +223,85 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
         None
     }
 
+    /// Stream the subscriber the replica's own blocks above `round`. Under the K-partial
+    /// designs, with the backlog streamed, a subscriber far behind (one that restarted, say)
+    /// needs only the last K rounds to admit current blocks: the stream starts K + 2 rounds
+    /// below the replica's latest block, and the subscriber asks for the history it skipped once
+    /// it has caught up (`RequestOwnRange`, [`Self::stream_history`]).
+    /// A subscribe renewed while the stream runs, from at most one round below the latest own
+    /// block, leaves the stream as it is: there is nothing to send again.
     pub async fn disseminate_own_blocks(&mut self, round: RoundNumber) {
+        let latest = self
+            .inner
+            .block_reader
+            .last_own_block_ref()
+            .map_or(0, |r| r.round);
+        if self.own_blocks.is_some() && round + 1 >= latest {
+            return;
+        }
         if let Some(existing) = self.own_blocks.take() {
             C::abort(&existing);
             existing.await.ok();
         }
-
+        let mut from = round;
+        if let Design::Kpartial { depth, .. } = self.inner.design
+            && self.parameters.stream_backlog
+        {
+            from = from.max(latest.saturating_sub(depth + 2));
+        }
         let handle = C::spawn(Self::stream_own_blocks(
             self.sender.clone(),
             self.inner.clone(),
-            round,
+            from,
             self.parameters.batch_size,
             self.parameters.stream_backlog,
             self.metrics.clone(),
         ));
         self.own_blocks = Some(handle);
+    }
+
+    /// Stream the subscriber the replica's own blocks above `from` up to `until`, beside the
+    /// live stream; a later request replaces an earlier one.
+    pub async fn stream_history(&mut self, from: RoundNumber, until: RoundNumber) {
+        if let Some(existing) = self.own_history.take() {
+            C::abort(&existing);
+            existing.await.ok();
+        }
+        self.own_history = Some(C::spawn(Self::stream_own_range(
+            self.sender.clone(),
+            self.inner.clone(),
+            from,
+            until,
+            self.parameters.batch_size,
+            self.metrics.clone(),
+        )));
+    }
+
+    /// Stream the replica's own blocks above `round` up to `until`, batch after batch, then stop.
+    async fn stream_own_range(
+        to: mpsc::Sender<NetworkMessage>,
+        inner: Arc<NetworkSyncerInner<C, D>>,
+        mut round: RoundNumber,
+        until: RoundNumber,
+        batch_size: usize,
+        metrics: Arc<Metrics>,
+    ) -> Option<()> {
+        while round < until {
+            let blocks = inner.block_reader.get_own_blocks(round, batch_size);
+            if blocks.is_empty() {
+                return Some(());
+            }
+            for block in blocks {
+                if block.round() > until {
+                    return Some(());
+                }
+                round = block.round();
+                let message = NetworkMessage::Block(block, C::timestamp_utc());
+                metrics.observe_message_sent(MessageKind::Push, &message);
+                to.send(message).await.ok()?;
+            }
+        }
+        Some(())
     }
 
     async fn stream_own_blocks(
@@ -433,6 +546,28 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                     .map(|(claimed, claimers)| (Want::Votes(claimed), claimers)),
             )
             .collect();
+        // The blocks held in part are wanted too, from the peer that sent their fragments first:
+        // a block may be referenced by no block held yet. Those the pull would no longer ask for
+        // are dropped.
+        let mut wants = wants;
+        {
+            let mut reassembly = self.inner.fragments();
+            if let Some(depth) = pull.depth {
+                reassembly.prune_below(state.lowest_undecided.saturating_sub(depth));
+            }
+            for (reference, from) in reassembly.partials() {
+                match wants
+                    .iter_mut()
+                    .find(|(want, _)| *want == Want::Block(reference))
+                {
+                    Some((_, holders)) => {
+                        holders.retain(|holder| *holder != from);
+                        holders.insert(0, from);
+                    }
+                    None => wants.push((Want::Block(reference), vec![from])),
+                }
+            }
+        }
         let wanted: HashSet<Want> = wants.iter().map(|(want, _)| *want).collect();
         // Arrived, by the answer or otherwise; the response time of a block requested more than
         // once is ambiguous. Fed to the control in a fixed order, so that runs repeat.
@@ -492,14 +627,38 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             if budget == Some(0) {
                 continue;
             }
-            let peer = if holders.is_empty() {
-                reference.authority
-            } else {
-                holders[entry.tries as usize % holders.len()]
-            };
-            if peer == self.id {
-                continue;
+            // The holders known (or the block's author), each tried twice in turn; then every
+            // connected peer in turn: in a sparse DAG a block may be referenced by its
+            // author's next block alone, and its author may be gone or lossy, while most peers
+            // hold it. From the candidate this try rotates to, the first the replica is
+            // connected to: a holder that crashed would otherwise be chosen again at every try.
+            let mut known = holders.clone();
+            if known.is_empty() {
+                known.push(reference.authority);
             }
+            let tries = entry.tries as usize;
+            let candidates: Vec<Authority> = if tries < 2 * known.len() {
+                let start = tries % known.len();
+                known[start..]
+                    .iter()
+                    .chain(&known[..start])
+                    .copied()
+                    .collect()
+            } else {
+                let mut peers: Vec<Authority> = self.senders.keys().copied().collect();
+                peers.sort();
+                if !peers.is_empty() {
+                    let start = (tries - 2 * known.len()) % peers.len();
+                    peers.rotate_left(start);
+                }
+                peers
+            };
+            let Some(peer) = candidates
+                .into_iter()
+                .find(|peer| *peer != self.id && self.senders.contains_key(peer))
+            else {
+                continue;
+            };
             if let Some(budget) = budget.as_mut() {
                 *budget -= 1;
             }
@@ -514,6 +673,40 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             let (blocks, votes): (Vec<Want>, Vec<Want>) = wants
                 .into_iter()
                 .partition(|want| matches!(want, Want::Block(_)));
+            // A block held in part: ask for the fragments it lacks, one request per block.
+            let (partial, blocks): (Vec<(Want, Vec<u16>)>, Vec<(Want, Option<Vec<u16>>)>) = {
+                let reassembly = self.inner.fragments();
+                let (partial, whole): (Vec<_>, Vec<_>) = blocks
+                    .into_iter()
+                    .map(|want| (want, reassembly.missing(&want.reference())))
+                    .partition(|(_, missing)| missing.is_some());
+                (
+                    partial
+                        .into_iter()
+                        .map(|(want, missing)| (want, missing.expect("partial")))
+                        .collect(),
+                    whole,
+                )
+            };
+            let blocks: Vec<Want> = blocks.into_iter().map(|(want, _)| want).collect();
+            for (want, missing) in partial {
+                let Ok(permit) = sender.try_reserve() else {
+                    break;
+                };
+                let message = NetworkMessage::RequestFragments(want.reference(), missing);
+                self.metrics
+                    .observe_message_sent(MessageKind::Request, &message);
+                permit.send(message);
+                self.metrics.inc_block_sync_requests_sent(peer);
+                let entry = self.pulls.get_mut(&want).expect("requested");
+                entry.tries += 1;
+                entry.sent_at = now;
+                entry.next_at = now
+                    + match &self.control {
+                        Some(control) => control.retry_after(entry.tries, pull.backoff_after),
+                        None => pull.retry_after(entry.tries),
+                    };
+            }
             let chunks = blocks
                 .chunks(net_sync::MAXIMUM_BLOCK_REQUEST)
                 .chain(votes.chunks(net_sync::MAXIMUM_BLOCK_REQUEST));

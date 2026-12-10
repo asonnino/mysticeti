@@ -467,17 +467,11 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
     pub fn pull_state(&self) -> PullState {
         let mut missing = Vec::new();
         for reference in self.block_manager.missing_blocks().iter().flatten() {
-            // Every author of a waiting block holds the missing one; the authors of the latest
-            // few suffice to rotate among, and a rejoining replica may have thousands waiting.
-            let mut holders = Vec::new();
-            for waiter in self.block_manager.waiting_on(reference).rev() {
-                if waiter.authority != self.authority && !holders.contains(&waiter.authority) {
-                    holders.push(waiter.authority);
-                    if holders.len() == PULL_HOLDERS {
-                        break;
-                    }
-                }
-            }
+            // The authors of the latest few blocks waiting for it (or, K-partial, on those)
+            // suffice to rotate among; a rejoining replica may have thousands waiting.
+            let holders = self
+                .block_manager
+                .holders_of(reference, self.authority, PULL_HOLDERS);
             missing.push((*reference, holders));
         }
         missing.sort_by_key(|(reference, _)| (reference.round, reference.authority));

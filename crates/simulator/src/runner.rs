@@ -168,7 +168,7 @@ impl SimulationState {
         PrivateReplicaConfig::new_for_benchmarks(&PathBuf::from("simulator"), committee_size)
     }
 
-    /// Start the replica of `authority`, on its WAL at `wal` or on ephemeral storage.
+    /// Start the replica of `authority`, on its WAL at `wal` or in memory.
     async fn start_replica(
         authority: Authority,
         public_config: &PublicReplicaConfig,
@@ -180,7 +180,7 @@ impl SimulationState {
     ) -> ReplicaHandle<SimulatorContext> {
         let storage = match wal {
             Some(path) => StorageKind::Wal(path.clone()),
-            None => StorageKind::Ephemeral,
+            None => StorageKind::Memory,
         };
         let mut builder = ReplicaBuilder::new(authority, public_config.clone(), private_config)
             .with_storage(storage)
