@@ -1,0 +1,12 @@
+{
+  "base": {
+    "duration_secs": 10,
+    "replica_parameters": {"consensus": {"protocol": "mysticeti", "leader_count": 1}},
+    "load_generator": {"load": 100, "transaction_size": 512, "initial_delay": "0s"}
+  },
+  "grid": {
+    "replica_parameters.consensus.protocol": ["mysticeti", "blue-bottle-partially-synchronous"],
+    "committee_size": [10, 50]
+  },
+  "seeds": [1, 2, 3]
+}
