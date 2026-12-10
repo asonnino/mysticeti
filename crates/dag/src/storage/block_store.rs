@@ -81,15 +81,15 @@ impl BlockStore {
         let Some(blocks) = self.index.get(&round) else {
             return vec![];
         };
-        blocks
+        // By digest, for the reason of `get_blocks_by_round`.
+        let mut entries: Vec<_> = blocks
             .iter()
-            .filter_map(|((a, _), entry)| {
-                if *a == authority {
-                    Some(entry.clone())
-                } else {
-                    None
-                }
-            })
+            .filter(|((a, _), _)| *a == authority)
+            .collect();
+        entries.sort_unstable_by_key(|(key, _)| **key);
+        entries
+            .into_iter()
+            .map(|(_, entry)| entry.clone())
             .collect()
     }
 
@@ -97,7 +97,14 @@ impl BlockStore {
         let Some(blocks) = self.index.get(&round) else {
             return vec![];
         };
-        blocks.values().cloned().collect()
+        // In a fixed order (author, then digest): the map's own order differs between
+        // processes, and callers that act on the first of several blocks would differ too.
+        let mut entries: Vec<_> = blocks.iter().collect();
+        entries.sort_unstable_by_key(|(key, _)| **key);
+        entries
+            .into_iter()
+            .map(|(_, entry)| entry.clone())
+            .collect()
     }
 
     pub(super) fn get_block(&self, reference: BlockReference) -> Option<IndexEntry> {

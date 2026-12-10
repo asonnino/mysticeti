@@ -15,6 +15,8 @@ pub const BLOCK_LATENCY_S: &str = "block_latency_s";
 pub const BLOCK_LATENCY_SQUARED_S: &str = "block_latency_squared_s";
 pub const COMMITTED_LEADERS_TOTAL: &str = "committed_leaders_total";
 pub const LEADER_TIMEOUT_TOTAL: &str = "leader_timeout_total";
+pub const EXCLUDED_BLOCKS_TOTAL: &str = "excluded_blocks_total";
+pub const REPROPOSED_TRANSACTIONS_TOTAL: &str = "reproposed_transactions_total";
 pub const SUBMITTED_TRANSACTIONS: &str = "submitted_transactions";
 pub const MISSING_BLOCKS: &str = "missing_blocks";
 pub const BLOCK_SYNC_REQUESTS_SENT: &str = "block_sync_requests_sent";
@@ -87,6 +89,8 @@ pub enum MessageKind {
     Relay,
     /// A request for blocks.
     Request,
+    /// A request for the votes for claimed blocks (K-partial sparse design).
+    RequestVotes,
     /// A requested block.
     Response,
     /// The requested blocks the sender does not hold.
@@ -94,11 +98,12 @@ pub enum MessageKind {
 }
 
 impl MessageKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Subscribe,
         Self::Push,
         Self::Relay,
         Self::Request,
+        Self::RequestVotes,
         Self::Response,
         Self::NotFound,
     ];
@@ -110,6 +115,7 @@ impl MessageKind {
             Self::Push => "push",
             Self::Relay => "relay",
             Self::Request => "request",
+            Self::RequestVotes => "request-votes",
             Self::Response => "response",
             Self::NotFound => "not-found",
         }

@@ -60,7 +60,7 @@ impl<D: DagConsensus> CoreDispatch<SimulatorContext, D> for InlineDispatcher<D> 
     }
 
     async fn cleanup(&self) {
-        self.syncer.lock().await.core().cleanup();
+        self.syncer.lock().await.core_mut().cleanup();
     }
 
     async fn get_missing_blocks(&self) -> Vec<HashSet<BlockReference>> {

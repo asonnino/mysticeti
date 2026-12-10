@@ -407,6 +407,39 @@ impl BlockManager {
         admitted
     }
 
+    /// Under K-partial admission, forget the held blocks below `round` not admitted, and stop
+    /// looking for missing blocks there: nothing reads below it.
+    pub fn prune_below(&mut self, round: RoundNumber) {
+        let Some(kpartial) = self.kpartial.as_mut() else {
+            return;
+        };
+        let below: Vec<BlockReference> = kpartial
+            .by_round
+            .range(..round)
+            .flat_map(|(_, blocks)| blocks.iter().copied())
+            .collect();
+        kpartial.by_round = kpartial.by_round.split_off(&round);
+        for reference in &below {
+            self.blocks_pending.remove(reference);
+            kpartial.held_to.remove(reference);
+        }
+        kpartial.dependents.retain(|reference, dependents| {
+            dependents.retain(|d| d.round >= round);
+            reference.round >= round || !dependents.is_empty()
+        });
+        kpartial.claimers.retain(|claimed, claimers| {
+            claimers.retain(|c| c.round >= round);
+            claimed.round >= round && !claimers.is_empty()
+        });
+        for missing in &mut self.missing {
+            missing.retain(|reference| reference.round >= round);
+        }
+        self.block_references_waiting.retain(|reference, waiting| {
+            waiting.retain(|w| w.round >= round);
+            reference.round >= round && !waiting.is_empty()
+        });
+    }
+
     /// Under K-partial admission, each claimed block whose votes from a quorum are not held,
     /// with the authors of the held blocks that claim it.
     pub fn unbacked_claims(&self) -> Vec<(BlockReference, Vec<crate::authority::Authority>)> {
@@ -605,6 +638,33 @@ mod tests {
         let votes = admitted(&mut manager, &mut storage, vec![dense(0, 2), dense(1, 2)]);
         assert_eq!(votes, vec![(0, 2), (1, 2), (3, 2)]);
         assert!(manager.unbacked_claims().is_empty());
+    }
+
+    #[test]
+    fn kpartial_prunes_held_blocks_and_missing_ones_below_a_round() {
+        let (mut manager, mut storage) = kpartial_manager(2);
+        // Rounds 3 to 5 held without rounds 1 and 2: rounds 3 to 5 wait, round 2 is missing.
+        assert!(admitted(&mut manager, &mut storage, rounds(3..=5)).is_empty());
+        assert!(
+            manager
+                .missing_blocks()
+                .iter()
+                .flatten()
+                .any(|m| m.round == 2)
+        );
+        manager.prune_below(4);
+        assert!(manager.blocks_pending.keys().all(|r| r.round >= 4));
+        assert_eq!(manager.blocks_pending.len(), 8);
+        assert!(
+            manager
+                .missing_blocks()
+                .iter()
+                .flatten()
+                .all(|m| m.round >= 4)
+        );
+        // What remains still admits: round 6 has its windows (rounds 4 and 5) held.
+        let six = admitted(&mut manager, &mut storage, rounds(6..=6));
+        assert_eq!(six.len(), 4);
     }
 
     fn rng(s: u8) -> StdRng {

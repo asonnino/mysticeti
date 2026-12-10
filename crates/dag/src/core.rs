@@ -55,6 +55,8 @@ pub struct Core<C: Ctx, D: DagConsensus> {
     committer: D,
     build: BuildRule,
     design: Design,
+    /// Under the K-partial designs, the own blocks built and not yet output, by round.
+    unoutput: std::collections::BTreeMap<RoundNumber, Data<Block>>,
 }
 
 /// One voting round watched for the fast commit quorum completing between two own
@@ -186,6 +188,7 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
             committer,
             build: BuildRule::Stock,
             design: Design::Stock,
+            unoutput: Default::default(),
         };
 
         if !unprocessed_blocks.is_empty() {
@@ -361,6 +364,9 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         });
         self.threshold_clock
             .add_block(*block.reference(), &self.committee);
+        if !self.design.is_stock() {
+            self.unoutput.insert(block.round(), block.clone());
+        }
         self.block_handler.handle_proposal(&block);
         self.proposed_block_stats(&block);
         let next_entry = if let Some((pos, _)) = self.pending.front() {
@@ -520,16 +526,24 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         }
     }
 
-    pub fn cleanup(&self) {
+    pub fn cleanup(&mut self) {
         const RETAIN_BELOW_COMMIT_ROUNDS: RoundNumber = 100;
 
         let last_decided_round = self
             .last_decided
             .map(|(round, _)| round)
             .unwrap_or(GENESIS_ROUND);
-        self.storage
-            .block_reader()
-            .cleanup(last_decided_round.saturating_sub(RETAIN_BELOW_COMMIT_ROUNDS));
+        // Under the K-partial designs nothing reads below K + D rounds under the lowest
+        // undecided leader: windows reach K rounds below a block, output D below a leader.
+        let retain = match self.design {
+            Design::Kpartial { depth, output, .. } => depth + output.unwrap_or(depth),
+            Design::Stock => RETAIN_BELOW_COMMIT_ROUNDS,
+        };
+        let threshold = last_decided_round.saturating_sub(retain);
+        self.storage.block_reader().cleanup(threshold);
+        if !self.design.is_stock() {
+            self.block_manager.prune_below(threshold);
+        }
 
         self.block_handler.cleanup();
     }
@@ -599,10 +613,16 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         let below = round - 1;
         let own = *self.last_own_block.block.reference();
         let reader = self.storage.block_reader();
-        // One block per other author one round below: the first held.
+        // One block per other author one round below: of twins, the least, so that the choice
+        // does not depend on the order the store returns them in.
+        let mut held: Vec<BlockReference> = reader
+            .get_blocks_by_round(below)
+            .iter()
+            .map(|block| *block.reference())
+            .collect();
+        held.sort();
         let mut others: Vec<BlockReference> = Vec::new();
-        for block in reader.get_blocks_by_round(below) {
-            let reference = *block.reference();
+        for reference in held {
             if reference.authority != self.authority
                 && !others.iter().any(|o| o.authority == reference.authority)
             {
@@ -650,8 +670,13 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
         let voters = reader.get_blocks_by_round(claimed + 1);
         let mut claims = Vec::new();
         for leader in leaders {
-            for block in reader.get_blocks_at_authority_round(leader, claimed) {
-                let reference = *block.reference();
+            let mut candidates: Vec<BlockReference> = reader
+                .get_blocks_at_authority_round(leader, claimed)
+                .iter()
+                .map(|block| *block.reference())
+                .collect();
+            candidates.sort();
+            for reference in candidates {
                 let mut votes = StakeAggregator::new(self.quorum_threshold());
                 if voters.iter().any(|voter| {
                     voter.includes().contains(&reference)
@@ -787,7 +812,59 @@ impl<C: Ctx, D: DagConsensus> Core<C, D> {
     ) -> Vec<CommittedSubDag> {
         let commit_data: Vec<_> = committed.iter().map(CommitData::from).collect();
         self.storage.write_commits(&commit_data);
+        let time_ns = C::timestamp_utc().as_nanos() as u64;
+        for sub_dag in &committed {
+            self.metrics.record_event(|| Event::Output {
+                node: self.authority,
+                leader: BlockId::from(&sub_dag.anchor),
+                blocks: sub_dag
+                    .blocks
+                    .iter()
+                    .map(|b| BlockId::from(b.reference()))
+                    .collect(),
+                time_ns,
+            });
+        }
+        if let Design::Kpartial { depth, output, .. } = self.design {
+            self.exclude(&committed, output.unwrap_or(depth));
+        }
         committed
+    }
+
+    /// Under the K-partial designs, settle the own blocks the committed sub-DAGs leave out:
+    /// leaders commit in increasing round, so once a leader of round `r` is output no later one
+    /// outputs a block below `r − output` (`Order.Excluded`). The transactions of such an own
+    /// block not output are proposed again, in the next block.
+    fn exclude(&mut self, committed: &[CommittedSubDag], output: u64) {
+        for sub_dag in committed {
+            for block in &sub_dag.blocks {
+                if block.author() == self.authority {
+                    self.unoutput.remove(&block.round());
+                }
+            }
+            let floor = sub_dag.anchor.round.saturating_sub(output);
+            let kept = self.unoutput.split_off(&floor);
+            let excluded = mem::replace(&mut self.unoutput, kept);
+            for block in excluded.into_values() {
+                let transactions: Vec<Transaction> = block.transactions().to_vec();
+                let count = transactions.len() as u64;
+                self.metrics.inc_excluded(count);
+                let time_ns = C::timestamp_utc().as_nanos() as u64;
+                self.metrics.record_event(|| Event::Excluded {
+                    node: self.authority,
+                    block: BlockId::from(block.reference()),
+                    transactions: count,
+                    time_ns,
+                });
+                if !transactions.is_empty() {
+                    let serialized =
+                        bincode::serialize(&transactions).expect("Payload serialization failed");
+                    let position = self.storage.write_payload(&serialized);
+                    self.pending
+                        .push_back((position, MetaStatement::Payload(transactions)));
+                }
+            }
+        }
     }
 
     pub fn take_recovered_committed_blocks(&mut self) -> HashSet<BlockReference> {

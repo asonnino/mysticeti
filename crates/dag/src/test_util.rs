@@ -121,6 +121,13 @@ pub fn build_dag(
     includes
 }
 
+/// Insert `block` into `storage` as admitted, for tests that build their own blocks.
+pub fn insert_block(storage: &mut Storage, block: Data<Block>) -> BlockReference {
+    let reference = *block.reference();
+    storage.insert_block(block);
+    reference
+}
+
 pub fn build_dag_layer(
     connections: Vec<(Authority, Vec<BlockReference>)>,
     storage: &mut Storage,

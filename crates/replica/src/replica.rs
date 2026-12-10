@@ -111,8 +111,17 @@ impl Replica {
 
         // DAG and consensus machinery.
         let (block_handler, transaction_sender) = RealBlockHandler::<C>::new(metrics.clone());
-        let commit_handler =
+        let mut commit_handler =
             CommitHandler::new(block_handler.transaction_time.clone(), metrics.clone());
+        if let dag::config::Design::Kpartial { depth, output, .. } = parameters.dag.design {
+            let validity = committee.total_stake() - protocol.quorum_threshold + 1;
+            commit_handler.set_kpartial(
+                depth,
+                output.unwrap_or(depth),
+                validity,
+                committee.clone(),
+            );
+        }
 
         let round_timeout = parameters
             .dag
@@ -120,7 +129,11 @@ impl Replica {
             .unwrap_or_else(|| protocol.default_round_timeout());
         let enable_synchronizer = parameters.dag.enable_synchronizer;
         let fsync = parameters.dag.fsync;
-        let committer = Committer::new(committee.clone(), storage.block_reader().clone(), protocol);
+        let mut committer =
+            Committer::new(committee.clone(), storage.block_reader().clone(), protocol);
+        if let dag::config::Design::Kpartial { depth, .. } = parameters.dag.design {
+            committer = committer.with_kpartial(depth);
+        }
         let mut core = Core::open(
             block_handler,
             authority,

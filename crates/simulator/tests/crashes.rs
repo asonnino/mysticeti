@@ -199,6 +199,7 @@ fn a_sparse_kpartial_node_restarts_from_its_wal() {
         config.replica_parameters.dag.design = Design::Kpartial {
             depth: 1000,
             sparse: true,
+            output: None,
         };
         config.replica_parameters.dag.sync.stream_backlog = true;
         let result = SimulationRunner::new(config).run().unwrap();

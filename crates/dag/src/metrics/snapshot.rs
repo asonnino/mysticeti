@@ -45,6 +45,11 @@ impl MetricsSnapshot {
         self.scalar_value(MESSAGE_BYTES_SENT_TOTAL, &[(LABEL_KIND, kind.as_label())]) as u64
     }
 
+    /// The value of the unlabelled counter or gauge `name`, for tests.
+    pub fn scalar_for_test(&self, name: &str) -> u64 {
+        self.scalar_value(name, &[]) as u64
+    }
+
     /// Number of leader timeouts observed by this replica.
     pub fn leader_timeouts(&self) -> u64 {
         self.scalar_value(LEADER_TIMEOUT_TOTAL, &[]) as u64

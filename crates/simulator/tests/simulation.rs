@@ -166,6 +166,8 @@ fn recording_events_without_changing_the_run() {
             recorded.events.iter().filter(move |event| match event {
                 Event::Built { node: n, .. }
                 | Event::Admitted { node: n, .. }
+                | Event::Excluded { node: n, .. }
+                | Event::Output { node: n, .. }
                 | Event::Decided { node: n, .. } => *n == node,
             })
         };
@@ -886,6 +888,7 @@ fn the_sparse_kpartial_design_commits_under_both_rules() {
         config.replica_parameters.dag.design = Design::Kpartial {
             depth: 1000,
             sparse: true,
+            output: None,
         };
         let result = SimulationRunner::new(config).run().unwrap();
         assert_eq!(result.outcome, Outcome::Pass, "{protocol:?}");
@@ -928,6 +931,7 @@ fn the_sparse_design_stays_live_under_loss() {
         config.replica_parameters.dag.design = Design::Kpartial {
             depth: 1000,
             sparse: true,
+            output: None,
         };
         config.replica_parameters.dag.sync = SyncParameters {
             stream_backlog: true,
@@ -954,4 +958,70 @@ fn the_sparse_design_stays_live_under_loss() {
             "seed {seed}: the last block was built at {last} ns"
         );
     }
+}
+
+#[test]
+fn a_poorly_connected_node_has_blocks_excluded_and_proposes_their_transactions_again() {
+    // Node 4 loses 30% of the packets it sends: its blocks arrive late, after the leaders that
+    // would have output them.
+    let config: SimulationConfig = serde_yaml::from_str(indoc! {"
+        committee_size: 10
+        duration_secs: 20
+        rng_seed: 1
+        replica_parameters:
+          consensus: {protocol: mysticeti, leader_count: 1}
+          dag:
+            build: reactive
+            design: {kpartial: {depth: 6, sparse: true}}
+            sync: {stream_backlog: true, resubscribe_ms: 1000, pull: {timer_ms: 100, adaptive: {}}}
+        load_generator: {load: 100, transaction_size: 512, initial_delay: 0s}
+        uplink: {rate_mbps: 1000, buffer_bytes: 4000000}
+        downlink: {rate_mbps: 1000, buffer_bytes: 4000000}
+        loss: {packet_loss: 0.0, nodes: [{node: 4, sender: 0.3}]}
+    "})
+    .unwrap();
+    let result = SimulationRunner::new(config).run().unwrap();
+    assert_eq!(result.outcome, Outcome::Pass);
+    // Only the node whose blocks arrive late has blocks excluded.
+    let excluded: Vec<u64> = result
+        .metrics
+        .iter()
+        .map(|m| m.scalar_for_test("excluded_blocks_total"))
+        .collect();
+    assert!(excluded[4] > 0, "excluded {excluded:?}");
+    assert!(
+        excluded
+            .iter()
+            .enumerate()
+            .all(|(i, &e)| i == 4 || e <= excluded[4]),
+        "excluded {excluded:?}"
+    );
+    assert!(result.metrics[4].scalar_for_test("reproposed_transactions_total") > 0);
+}
+
+#[test]
+fn the_kpartial_designs_repeat_on_the_same_seed() {
+    // Under loss, with an equivocating leader and the adaptive pull: every choice among twins,
+    // and every order of arrivals fed to the pull's control, is fixed.
+    let config = || -> SimulationConfig {
+        serde_yaml::from_str(indoc! {"
+            committee_size: 10
+            duration_secs: 10
+            rng_seed: 3
+            record_events: true
+            equivocating_leaders: [3]
+            replica_parameters:
+              consensus: {protocol: mysticeti, leader_count: 1}
+              dag:
+                build: reactive
+                design: {kpartial: {depth: 6, sparse: true}}
+                sync: {stream_backlog: true, resubscribe_ms: 1000, pull: {timer_ms: 100, adaptive: {}}}
+            loss: {packet_loss: 0.01}
+        "})
+        .unwrap()
+    };
+    let first = SimulationRunner::new(config()).run().unwrap();
+    let second = SimulationRunner::new(config()).run().unwrap();
+    assert_eq!(first.outcome, Outcome::Pass);
+    assert!(first.events == second.events, "two runs on one seed differ");
 }

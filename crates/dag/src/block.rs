@@ -471,6 +471,7 @@ pub(crate) mod test {
     const KPARTIAL: Design = Design::Kpartial {
         depth: 6,
         sparse: true,
+        output: None,
     };
 
     #[test]

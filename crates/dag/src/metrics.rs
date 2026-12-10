@@ -119,6 +119,14 @@ impl Metrics {
         self.coarse.leader_timeout_total.inc();
     }
 
+    /// One own block excluded, with `transactions` proposed again.
+    pub fn inc_excluded(&self, transactions: u64) {
+        self.coarse.excluded_blocks_total.inc();
+        self.coarse
+            .reproposed_transactions_total
+            .inc_by(transactions);
+    }
+
     pub fn inc_core_lock_enqueued(&self) {
         self.coarse.core_lock_enqueued.inc();
     }

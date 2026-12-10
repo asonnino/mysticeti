@@ -31,14 +31,21 @@ use dag::{
 /// (idempotent) to determine whether a leader can be
 /// committed or skipped.
 pub(crate) struct BaseCommitter {
-    committee: Arc<Committee>,
-    block_reader: BlockReader,
+    pub(crate) committee: Arc<Committee>,
+    pub(crate) block_reader: BlockReader,
     leader_elector: LeaderElector,
     direct_commit_quorum: Stake,
     direct_skip_quorum: Stake,
     certificate_quorum: Stake,
     fast_path: Option<FastPath>,
-    anchor_link_size: Stake,
+    pub(crate) anchor_link_size: Stake,
+    /// The K-partial rule (`crate::sparse`), with the depth K of windows and the `f + c + 1`
+    /// authors that reach an anchor point; the stock rule when unset.
+    kpartial: Option<(u64, Stake)>,
+    /// Memo of the slots the K-partial rule decided from an anchor, keyed by the anchor and
+    /// the slot: a decision taken on what a node holds stands as it holds more.
+    pub(crate) sparse_decided:
+        RefCell<HashMap<(BlockReference, Authority, RoundNumber), LeaderStatus>>,
     pub(crate) wave: Wave,
     leader_offset: RoundNumber,
     /// Memo of [`BaseCommitter::find_support`], keyed by the block searched from and the
@@ -71,7 +78,15 @@ impl BaseCommitter {
             ),
             leader_offset,
             support: RefCell::default(),
+            kpartial: None,
+            sparse_decided: RefCell::default(),
         }
+    }
+
+    /// Decide by the K-partial rule, with windows to depth `depth`, an anchor point reached by
+    /// `validity` (`f + c + 1`) authors.
+    pub(crate) fn set_kpartial(&mut self, depth: u64, validity: Stake) {
+        self.kpartial = Some((depth, validity));
     }
 
     /// Forget the memoised supports of slots below `round`, which are no longer queried.
@@ -79,10 +94,13 @@ impl BaseCommitter {
         self.support
             .borrow_mut()
             .retain(|&(_, _, slot_round), _| slot_round >= round);
+        self.sparse_decided
+            .borrow_mut()
+            .retain(|&(_, _, slot_round), _| slot_round >= round);
     }
 
     #[cfg(test)]
-    fn new_for_test(
+    pub(crate) fn new_for_test(
         committee: &Arc<Committee>,
         block_reader: BlockReader,
         wave_length: RoundNumber,
@@ -181,6 +199,11 @@ impl BaseCommitter {
     /// Check whether the specified block (`potential_certificate`) is a vote for
     /// the specified leader (`leader_block`).
     fn is_vote(&self, potential_vote: &Data<Block>, leader_block: &Data<Block>) -> bool {
+        if self.kpartial.is_some() {
+            // A vote is a reference one round above.
+            return potential_vote.round() == leader_block.round() + 1
+                && potential_vote.includes().contains(leader_block.reference());
+        }
         let (author, round) = leader_block.author_round();
         self.find_support((author, round), potential_vote) == Some(*leader_block.reference())
     }
@@ -221,6 +244,10 @@ impl BaseCommitter {
             tracing::trace!("[{self}] {decision_block:?} claims {leader_block:?}");
             return true;
         }
+        if self.kpartial.is_some() {
+            // Under the K-partial rule the certificates of the three-round row are claims.
+            return false;
+        }
         let votes = decision_block.includes().iter().map(|reference| {
             self.block_reader
                 .get_block(*reference)
@@ -239,12 +266,15 @@ impl BaseCommitter {
     /// graded indirect rule: commit the leader block with a certified link to the
     /// anchor; else, for fast-path protocols, commit the leader block backed by a weak
     /// quorum of anchor-linked votes; else skip the target leader.
-    fn decide_leader_from_anchor(
+    pub(crate) fn decide_leader_from_anchor(
         &self,
         anchor: &Data<Block>,
         leader: Authority,
         leader_round: RoundNumber,
     ) -> LeaderStatus {
+        if let Some((depth, validity)) = self.kpartial {
+            return self.sparse_decide_from_anchor(anchor, leader, leader_round, depth, validity);
+        }
         // Get the block(s) proposed by the leader. There could be more than one leader block
         // per round (produced by a Byzantine leader).
         let leader_blocks = self
@@ -320,10 +350,17 @@ impl BaseCommitter {
         let mut aggregator = StakeAggregator::new(self.direct_skip_quorum);
         for voting_block in voting_blocks {
             let voter = voting_block.reference().authority;
-            if self
-                .find_support((leader, leader_round), voting_block)
-                .is_none()
-            {
+            let blames = if self.kpartial.is_some() {
+                // A block one round above that references no candidate of the slot.
+                !voting_block
+                    .includes()
+                    .iter()
+                    .any(|r| r.authority == leader && r.round == leader_round)
+            } else {
+                self.find_support((leader, leader_round), voting_block)
+                    .is_none()
+            };
+            if blames {
                 tracing::trace!(
                     "[{self}] {voting_block:?} is a blame for leader {}",
                     leader.with_round(leader_round)
@@ -374,6 +411,10 @@ impl BaseCommitter {
         let Some(fast_path) = &self.fast_path else {
             return false;
         };
+        if self.kpartial.is_some() {
+            // The K-partial rule has no fast path.
+            return false;
+        }
         let mut votes_stake_aggregator = StakeAggregator::new(fast_path.commit_quorum);
         for voting_block in voting_blocks {
             let authority = voting_block.reference().authority;

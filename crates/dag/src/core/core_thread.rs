@@ -155,7 +155,7 @@ impl<C: Ctx, D: DagConsensus> CoreThread<C, D> {
                     sender.send(()).ok();
                 }
                 CoreThreadCommand::Cleanup(sender) => {
-                    self.syncer.core().cleanup();
+                    self.syncer.core_mut().cleanup();
                     sender.send(()).ok();
                 }
                 CoreThreadCommand::GetMissing(sender) => {

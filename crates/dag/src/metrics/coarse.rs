@@ -16,10 +16,11 @@ use super::names::{
     COMMIT_TYPE_DIRECT_SKIP, COMMIT_TYPE_FAST_COMMIT, COMMIT_TYPE_INDIRECT_COMMIT_CERTIFICATE,
     COMMIT_TYPE_INDIRECT_COMMIT_WEAK, COMMIT_TYPE_INDIRECT_SKIP, COMMIT_TYPE_SLOW_COMMIT,
     COMMITTED_LEADERS_TOTAL, CORE_LOCK_DEQUEUED, CORE_LOCK_ENQUEUED, CORE_LOCK_UTIL,
-    GLOBAL_IN_MEMORY_BLOCKS, GLOBAL_IN_MEMORY_BLOCKS_BYTES, INTER_BLOCK_LATENCY_S, LABEL_AUTHORITY,
-    LABEL_COMMIT_TYPE, LABEL_FULFILLED, LABEL_KIND, LABEL_PROC, LATENCY_S, LATENCY_SQUARED_S,
-    LEADER_TIMEOUT_TOTAL, MESSAGE_BYTES_SENT_TOTAL, MESSAGES_SENT_TOTAL, MISSING_BLOCKS,
-    MessageKind, SUBMITTED_TRANSACTIONS, UTILIZATION_TIMER, WAL_MAPPINGS,
+    EXCLUDED_BLOCKS_TOTAL, GLOBAL_IN_MEMORY_BLOCKS, GLOBAL_IN_MEMORY_BLOCKS_BYTES,
+    INTER_BLOCK_LATENCY_S, LABEL_AUTHORITY, LABEL_COMMIT_TYPE, LABEL_FULFILLED, LABEL_KIND,
+    LABEL_PROC, LATENCY_S, LATENCY_SQUARED_S, LEADER_TIMEOUT_TOTAL, MESSAGE_BYTES_SENT_TOTAL,
+    MESSAGES_SENT_TOTAL, MISSING_BLOCKS, MessageKind, REPROPOSED_TRANSACTIONS_TOTAL,
+    SUBMITTED_TRANSACTIONS, UTILIZATION_TIMER, WAL_MAPPINGS,
 };
 use crate::authority::Authority;
 
@@ -64,6 +65,10 @@ pub(super) struct CoarseMetrics {
     /// neither allocates nor hashes label values.
     pub committed_leaders: Vec<DecidedLeaderCounters>,
     pub leader_timeout_total: IntCounter,
+    /// Own blocks no committed leader output within D rounds (K-partial designs).
+    pub excluded_blocks_total: IntCounter,
+    /// Transactions of excluded own blocks proposed again.
+    pub reproposed_transactions_total: IntCounter,
     pub inter_block_latency_s: Histogram,
 
     pub block_store_unloaded_blocks: IntCounter,
@@ -196,6 +201,18 @@ impl CoarseMetrics {
             leader_timeout_total: register_int_counter_with_registry!(
                 LEADER_TIMEOUT_TOTAL,
                 "Total number of leader timeouts",
+                registry,
+            )
+            .unwrap(),
+            excluded_blocks_total: register_int_counter_with_registry!(
+                EXCLUDED_BLOCKS_TOTAL,
+                "Own blocks no committed leader output within D rounds",
+                registry,
+            )
+            .unwrap(),
+            reproposed_transactions_total: register_int_counter_with_registry!(
+                REPROPOSED_TRANSACTIONS_TOTAL,
+                "Transactions of excluded own blocks proposed again",
                 registry,
             )
             .unwrap(),

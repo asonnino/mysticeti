@@ -93,8 +93,14 @@ pub enum Design {
     /// and blocks of other authors only one round below, at most one each; it is dense (a
     /// quorum one round below) or, when `sparse`, may be sparse (its author's block one round
     /// below and leader blocks there). A replica admits a block once it holds the windows to
-    /// `depth` of its references.
-    Kpartial { depth: u64, sparse: bool },
+    /// `depth` of its references, and a committed leader outputs its available sub-DAG to
+    /// `output` rounds below it (`depth` when unset).
+    Kpartial {
+        depth: u64,
+        sparse: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<u64>,
+    },
 }
 
 impl Design {

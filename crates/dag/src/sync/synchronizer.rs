@@ -434,19 +434,25 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             )
             .collect();
         let wanted: HashSet<Want> = wants.iter().map(|(want, _)| *want).collect();
-        let control = &mut self.control;
+        // Arrived, by the answer or otherwise; the response time of a block requested more than
+        // once is ambiguous. Fed to the control in a fixed order, so that runs repeat.
+        let mut arrived: Vec<(Want, Option<Duration>)> = Vec::new();
         self.pulls.retain(|want, entry| {
             let wanted = wanted.contains(want);
-            if !wanted
-                && entry.tries > 0
-                && let Some(control) = control.as_mut()
-            {
-                // Arrived, by the answer or otherwise; the response time of a block requested
-                // more than once is ambiguous.
-                control.arrived((entry.tries == 1).then(|| now.saturating_sub(entry.sent_at)));
+            if !wanted && entry.tries > 0 {
+                arrived.push((
+                    *want,
+                    (entry.tries == 1).then(|| now.saturating_sub(entry.sent_at)),
+                ));
             }
             wanted
         });
+        if let Some(control) = self.control.as_mut() {
+            arrived.sort_by_key(|(want, _)| *want);
+            for (_, response_time) in arrived {
+                control.arrived(response_time);
+            }
+        }
 
         if let Some(control) = self.control.as_mut() {
             control.tick(now, || self.inner.queueing.take_mean());
@@ -516,12 +522,17 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                     break;
                 };
                 let references: Vec<BlockReference> = chunk.iter().map(Want::reference).collect();
-                let message = match chunk[0] {
-                    Want::Block(_) => NetworkMessage::RequestBlocks(references),
-                    Want::Votes(_) => NetworkMessage::RequestVotes(references),
+                let (message, kind) = match chunk[0] {
+                    Want::Block(_) => (
+                        NetworkMessage::RequestBlocks(references),
+                        MessageKind::Request,
+                    ),
+                    Want::Votes(_) => (
+                        NetworkMessage::RequestVotes(references),
+                        MessageKind::RequestVotes,
+                    ),
                 };
-                self.metrics
-                    .observe_message_sent(MessageKind::Request, &message);
+                self.metrics.observe_message_sent(kind, &message);
                 permit.send(message);
                 self.metrics.inc_block_sync_requests_sent(peer);
                 for want in chunk {

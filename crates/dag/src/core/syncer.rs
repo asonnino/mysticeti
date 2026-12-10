@@ -155,6 +155,10 @@ impl<C: Ctx, D: DagConsensus> Syncer<C, D> {
         &self.core
     }
 
+    pub fn core_mut(&mut self) -> &mut Core<C, D> {
+        &mut self.core
+    }
+
     /// Consume the syncer and yield the owned [`Storage`] — see [`Core::into_storage`].
     pub fn into_storage(self) -> Storage {
         self.core.into_storage()

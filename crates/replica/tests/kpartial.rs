@@ -22,6 +22,7 @@ use dag::{
 const KPARTIAL: Design = Design::Kpartial {
     depth: 100,
     sparse: true,
+    output: None,
 };
 
 #[test]

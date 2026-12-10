@@ -111,6 +111,18 @@ impl<C: Ctx> CommitHandler<C> {
         }
     }
 
+    /// Output committed leaders by the K-partial rule (see [`Linearizer::set_kpartial`]).
+    pub fn set_kpartial(
+        &mut self,
+        depth: u64,
+        output: u64,
+        validity: crate::committee::Stake,
+        committee: Arc<crate::committee::Committee>,
+    ) {
+        self.commit_interpreter
+            .set_kpartial(depth, output, validity, committee);
+    }
+
     pub fn committed_leaders(&self) -> &[BlockReference] {
         &self.committed_leaders
     }

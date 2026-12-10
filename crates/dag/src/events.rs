@@ -71,6 +71,22 @@ pub enum Event {
         block: BlockId,
         time_ns: u64,
     },
+    /// `node` output the committed `leader` with `blocks`, in ledger order (the leader's
+    /// sub-DAG less what was output before).
+    Output {
+        node: Authority,
+        leader: BlockId,
+        blocks: Vec<BlockId>,
+        time_ns: u64,
+    },
+    /// `node`'s own `block` was output by no committed leader within D rounds: it never enters
+    /// the ledger, and its transactions are proposed again (K-partial designs).
+    Excluded {
+        node: Authority,
+        block: BlockId,
+        transactions: u64,
+        time_ns: u64,
+    },
     /// `node` decided the slot of `leader` at `round`; `block` is the committed leader block.
     Decided {
         node: Authority,
