@@ -16,6 +16,7 @@ pub const BLOCK_LATENCY_SQUARED_S: &str = "block_latency_squared_s";
 pub const COMMITTED_LEADERS_TOTAL: &str = "committed_leaders_total";
 pub const LEADER_TIMEOUT_TOTAL: &str = "leader_timeout_total";
 pub const EXCLUDED_BLOCKS_TOTAL: &str = "excluded_blocks_total";
+pub const DECODED_FRAGMENTS_TOTAL: &str = "decoded_fragments_total";
 pub const REPROPOSED_TRANSACTIONS_TOTAL: &str = "reproposed_transactions_total";
 pub const SUBMITTED_TRANSACTIONS: &str = "submitted_transactions";
 pub const MISSING_BLOCKS: &str = "missing_blocks";
@@ -95,10 +96,12 @@ pub enum MessageKind {
     Response,
     /// The requested blocks the sender does not hold.
     NotFound,
+    /// Coded symbols.
+    Symbol,
 }
 
 impl MessageKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Subscribe,
         Self::Push,
         Self::Relay,
@@ -106,6 +109,7 @@ impl MessageKind {
         Self::RequestVotes,
         Self::Response,
         Self::NotFound,
+        Self::Symbol,
     ];
 
     /// Canonical string used in the Prometheus `kind` label.
@@ -118,6 +122,7 @@ impl MessageKind {
             Self::RequestVotes => "request-votes",
             Self::Response => "response",
             Self::NotFound => "not-found",
+            Self::Symbol => "symbol",
         }
     }
 }

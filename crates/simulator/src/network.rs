@@ -21,26 +21,43 @@ use dag::committee::Committee;
 use dag::context::Ctx;
 use dag::sync::{
     fragments,
-    network::{Connection, Network, NetworkMessage},
+    network::{Connection, Network, NetworkMessage, Stamp},
 };
 
 /// Most messages a link holds in flight before it stops taking new ones.
 const MAX_IN_FLIGHT: usize = 1024;
 
+/// The bytes a stamp's report adds to each packet.
+fn report_bytes(stamp: &Stamp) -> u64 {
+    if stamp.report.is_some() {
+        dag::sync::loss::REPORT_BYTES as u64
+    } else {
+        0
+    }
+}
+
 /// The encoded size of a message, in bytes: a block, alone or in part, as its fragments.
 fn message_bytes(message: &NetworkMessage) -> u64 {
     match message {
-        NetworkMessage::Block(block, _) => fragments::wire_bytes(block.serialized_bytes().len()),
-        NetworkMessage::Fragments(parts, _) => parts
+        NetworkMessage::Block(block, stamp) => {
+            let len = block.serialized_bytes().len();
+            fragments::wire_bytes(len) + report_bytes(stamp) * fragments::count(len) as u64
+        }
+        NetworkMessage::Fragments(parts, stamp) => parts
             .iter()
-            .map(|f| (fragments::FRAGMENT_HEADER + f.bytes.len()) as u64)
+            .map(|f| (fragments::FRAGMENT_HEADER + f.bytes.len()) as u64 + report_bytes(stamp))
+            .sum(),
+        NetworkMessage::Symbols(symbols, stamp) => symbols
+            .iter()
+            .map(|s| s.wire_bytes() as u64 + report_bytes(stamp))
             .sum(),
         _ => bincode::serialized_size(message).unwrap_or(0),
     }
 }
 
 /// How a message that carries a block travels over a datagram transport: one packet per
-/// fragment, those that arrive delivered as [`NetworkMessage::Fragments`].
+/// fragment, those that arrive delivered as [`NetworkMessage::Fragments`]; and coded symbols,
+/// one packet each.
 pub struct Split<T> {
     /// The packets of a message cut into fragments; `None` for any other message.
     pub fragments: fn(&T) -> Option<u64>,
@@ -63,6 +80,7 @@ fn message_fragments(message: &NetworkMessage) -> Option<u64> {
             Some(fragments::count(block.serialized_bytes().len()) as u64)
         }
         NetworkMessage::Fragments(parts, _) => Some(parts.len() as u64),
+        NetworkMessage::Symbols(symbols, _) => Some(symbols.len() as u64),
         _ => None,
     }
 }
@@ -78,6 +96,15 @@ fn keep_fragments(message: NetworkMessage, lost: &[bool]) -> NetworkMessage {
                 .zip(lost)
                 .filter(|(_, lost)| !**lost)
                 .map(|(part, _)| part)
+                .collect(),
+            sent_at,
+        ),
+        NetworkMessage::Symbols(symbols, sent_at) => NetworkMessage::Symbols(
+            symbols
+                .into_iter()
+                .zip(lost)
+                .filter(|(_, lost)| !**lost)
+                .map(|(symbol, _)| symbol)
                 .collect(),
             sent_at,
         ),
@@ -512,7 +539,7 @@ mod tests {
             let mut reassembly = Reassembly::default();
             for _ in 0..50 {
                 sender
-                    .send(NetworkMessage::Block(block.clone(), Duration::ZERO))
+                    .send(NetworkMessage::Block(block.clone(), Default::default()))
                     .await
                     .unwrap();
             }

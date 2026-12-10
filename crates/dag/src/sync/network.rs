@@ -26,16 +26,30 @@ use crate::{
     block::{Block, BlockReference, RoundNumber},
     data::Data,
     metrics::{Metrics, print_network_address_table},
-    sync::fragments::Fragment,
+    sync::{coding::Symbol, fragments::Fragment, loss::Report},
 };
 
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 
+/// When a message was sent, by its sender's clock (see [`super::queueing`]), and, with adaptive
+/// coding, the sender's loss report ([`Report`]).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stamp {
+    pub at: Duration,
+    pub report: Option<Report>,
+}
+
+impl From<Duration> for Stamp {
+    fn from(at: Duration) -> Self {
+        Self { at, report: None }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum NetworkMessage {
     SubscribeOwnFrom(RoundNumber), // subscribe from round number excluding
-    /// A block, with its sender's clock when it sent it (see [`super::queueing`]).
-    Block(Data<Block>, Duration),
+    /// A block, with its sender's stamp.
+    Block(Data<Block>, Stamp),
     /// Request a few specific block references (this is not indented for large requests).
     RequestBlocks(Vec<BlockReference>),
     /// Indicate that a requested block is not found.
@@ -46,14 +60,17 @@ pub enum NetworkMessage {
     /// Request the blocks one round above each of a few claimed leader blocks that reference it
     /// (its votes), which back a claim for it (K-partial sparse design).
     RequestVotes(Vec<BlockReference>),
-    /// Fragments of one block, with their sender's clock when it sent them: the part of a block
+    /// Fragments of one block, with their sender's stamp: the part of a block
     /// that arrived over a datagram transport, or the fragments a request asked for.
-    Fragments(Vec<Fragment>, Duration),
+    Fragments(Vec<Fragment>, Stamp),
     /// Request the fragments of a block held in part that the requester lacks.
     RequestFragments(BlockReference, Vec<u16>),
     /// Request the blocks at slots `(author, round)` of the window of a block, by its window
     /// bitmap, that the requester lacks.
     RequestWindow(BlockReference, Vec<(Authority, RoundNumber)>),
+    /// Coded symbols over the fragments of recent rounds, with their sender's stamp; one packet
+    /// each over a datagram transport.
+    Symbols(Vec<Symbol>, Stamp),
 }
 
 pub struct Network {

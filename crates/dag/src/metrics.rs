@@ -110,7 +110,13 @@ impl Metrics {
             .iter()
             .position(|k| *k == kind)
             .expect("every kind is listed");
-        let bytes = bincode::serialized_size(message).unwrap_or(0) + 4;
+        // Symbols by their wire size: a virtual payload is not computed to be counted.
+        let bytes = match message {
+            NetworkMessage::Symbols(symbols, _) => {
+                symbols.iter().map(|s| s.wire_bytes() as u64).sum::<u64>() + 16
+            }
+            _ => bincode::serialized_size(message).unwrap_or(0),
+        } + 4;
         self.coarse.messages_sent[index].inc();
         self.coarse.message_bytes_sent[index].inc_by(bytes);
     }
@@ -125,6 +131,11 @@ impl Metrics {
         self.coarse
             .reproposed_transactions_total
             .inc_by(transactions);
+    }
+
+    /// `count` fragments decoded from coded symbols.
+    pub fn inc_decoded_fragments(&self, count: u64) {
+        self.coarse.decoded_fragments_total.inc_by(count);
     }
 
     pub fn inc_core_lock_enqueued(&self) {

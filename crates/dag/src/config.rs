@@ -147,6 +147,131 @@ pub struct SyncParameters {
     /// links the first may be lost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resubscribe_ms: Option<u64>,
+    /// Send coded symbols over the fragments of recent rounds (see [`Coding`]); none when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding: Option<Coding>,
+}
+
+/// Coded symbols (see [`crate::sync::coding`]). A replica sends a batch of symbols at each
+/// trigger ([`CodingTrigger`]; by default on building round r over the `span` rounds below it,
+/// and on first holding whole blocks of round r from `f + 1` other authors over round r), over
+/// the blocks it holds whole of those rounds and those of older rounds first held since its last
+/// batch (less `recent_ms`); as many as the 99.9th percentile of the fragments lost at `loss`
+/// plus `margin`, spread over its peers in turn. A replica that has sent none for `idle_ms` sends a batch over the rounds
+/// above its quorum round.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Coding {
+    /// The loss per packet the replica assumes.
+    pub loss: f64,
+    /// When a batch is sent and over which rounds.
+    pub trigger: CodingTrigger,
+    pub span: u64,
+    pub margin: u64,
+    pub recent_ms: u64,
+    pub idle_ms: u64,
+    /// Symbols are kept for this many rounds below the highest received.
+    pub keep_rounds: u64,
+    /// A block held in part is pulled only this long after it is first found incomplete, so that
+    /// symbols may repair it first (its repair deadline).
+    pub repair_ms: u64,
+    /// Payloads computed only when a fragment is decoded (simulator; see
+    /// [`crate::sync::coding::Payload::Virtual`]).
+    pub virtual_payload: bool,
+    /// Size the symbols for each receiver from its reported loss and margin (see
+    /// [`AdaptiveCoding`]); without it, every batch assumes `loss` and `margin`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive: Option<AdaptiveCoding>,
+}
+
+/// Adaptive coding (see [`crate::sync::loss`]). A replica estimates the loss on its incoming
+/// links from the fragments missing from the pushes it receives, and reports the estimate and
+/// its margin in its blocks and symbols; a sender gives each receiver its share of
+/// `(q999(p · F) + m) / (1 − p)` symbols for a batch over F fragments, from the receiver's
+/// report (p, m), with its own estimate as a floor on p. A receiver raises its margin after a
+/// quorum round in which a block that symbols covered was pulled, and lowers it slowly otherwise.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AdaptiveCoding {
+    /// Time constant of the fast estimate.
+    pub fast_ms: u64,
+    /// Time constant of the slow estimate.
+    pub slow_ms: u64,
+    /// The fast estimate is used when it exceeds the slow one by this many standard errors.
+    pub gate: f64,
+    /// The slow estimate restarts when the fast one departs from it by this many standard
+    /// errors, at most once per three fast time constants.
+    pub reset: f64,
+    /// The Beta prior of the estimate: fragments lost and received.
+    pub prior_lost: f64,
+    pub prior_received: f64,
+    /// The highest loss a budget plans for: more symbols do not repair an outage.
+    pub loss_cap: f64,
+    /// The margin is multiplied by `margin_up` after a quorum round with a miss, and lowered by
+    /// `margin_down` after one without, within `margin_min..=margin_max`. The floor is above the
+    /// Python simulator's 1: with f crashed every live block is needed, and with so few symbols
+    /// a block lost often waits for a later batch, which no pull reveals as a miss.
+    pub margin_up: f64,
+    pub margin_down: f64,
+    pub margin_min: f64,
+    pub margin_max: f64,
+    /// A peer counts as live, sending symbols, while a push from it arrived within this long:
+    /// a receiver's need is divided among the live senders.
+    pub live_ms: u64,
+}
+
+impl Default for AdaptiveCoding {
+    fn default() -> Self {
+        Self {
+            fast_ms: 100,
+            slow_ms: 2_000,
+            gate: 2.0,
+            reset: 3.0,
+            prior_lost: 0.2,
+            prior_received: 19.8,
+            loss_cap: 0.25,
+            margin_up: 2.0,
+            margin_down: 0.05,
+            margin_min: 6.0,
+            margin_max: 30.0,
+            live_ms: 1_000,
+        }
+    }
+}
+
+/// When a replica sends a batch of symbols, and over which rounds.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodingTrigger {
+    /// On first holding whole blocks of round r from `f + 1` other authors: over round r and the
+    /// `span - 1` below.
+    Held,
+    /// The same moment, over the `span` rounds below r.
+    HeldBelow,
+    /// On building its block of round r: over the `span` rounds below r, which its block
+    /// depends on.
+    Build,
+    /// Both: on building round r over the `span` rounds below it, and on first holding whole
+    /// blocks of round r from `f + 1` other authors over round r alone.
+    #[default]
+    Hybrid,
+}
+
+impl Default for Coding {
+    fn default() -> Self {
+        Self {
+            loss: 0.01,
+            trigger: CodingTrigger::Hybrid,
+            span: 2,
+            margin: 3,
+            recent_ms: 100,
+            idle_ms: 150,
+            keep_rounds: 8,
+            repair_ms: 200,
+            virtual_payload: false,
+            adaptive: None,
+        }
+    }
 }
 
 /// When and whom a replica asks for the blocks it lacks.

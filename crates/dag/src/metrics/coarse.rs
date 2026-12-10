@@ -16,11 +16,11 @@ use super::names::{
     COMMIT_TYPE_DIRECT_SKIP, COMMIT_TYPE_FAST_COMMIT, COMMIT_TYPE_INDIRECT_COMMIT_CERTIFICATE,
     COMMIT_TYPE_INDIRECT_COMMIT_WEAK, COMMIT_TYPE_INDIRECT_SKIP, COMMIT_TYPE_SLOW_COMMIT,
     COMMITTED_LEADERS_TOTAL, CORE_LOCK_DEQUEUED, CORE_LOCK_ENQUEUED, CORE_LOCK_UTIL,
-    EXCLUDED_BLOCKS_TOTAL, GLOBAL_IN_MEMORY_BLOCKS, GLOBAL_IN_MEMORY_BLOCKS_BYTES,
-    INTER_BLOCK_LATENCY_S, LABEL_AUTHORITY, LABEL_COMMIT_TYPE, LABEL_FULFILLED, LABEL_KIND,
-    LABEL_PROC, LATENCY_S, LATENCY_SQUARED_S, LEADER_TIMEOUT_TOTAL, MESSAGE_BYTES_SENT_TOTAL,
-    MESSAGES_SENT_TOTAL, MISSING_BLOCKS, MessageKind, REPROPOSED_TRANSACTIONS_TOTAL,
-    SUBMITTED_TRANSACTIONS, UTILIZATION_TIMER, WAL_MAPPINGS,
+    DECODED_FRAGMENTS_TOTAL, EXCLUDED_BLOCKS_TOTAL, GLOBAL_IN_MEMORY_BLOCKS,
+    GLOBAL_IN_MEMORY_BLOCKS_BYTES, INTER_BLOCK_LATENCY_S, LABEL_AUTHORITY, LABEL_COMMIT_TYPE,
+    LABEL_FULFILLED, LABEL_KIND, LABEL_PROC, LATENCY_S, LATENCY_SQUARED_S, LEADER_TIMEOUT_TOTAL,
+    MESSAGE_BYTES_SENT_TOTAL, MESSAGES_SENT_TOTAL, MISSING_BLOCKS, MessageKind,
+    REPROPOSED_TRANSACTIONS_TOTAL, SUBMITTED_TRANSACTIONS, UTILIZATION_TIMER, WAL_MAPPINGS,
 };
 use crate::authority::Authority;
 
@@ -69,6 +69,8 @@ pub(super) struct CoarseMetrics {
     pub excluded_blocks_total: IntCounter,
     /// Transactions of excluded own blocks proposed again.
     pub reproposed_transactions_total: IntCounter,
+    /// Fragments decoded from coded symbols.
+    pub decoded_fragments_total: IntCounter,
     pub inter_block_latency_s: Histogram,
 
     pub block_store_unloaded_blocks: IntCounter,
@@ -207,6 +209,12 @@ impl CoarseMetrics {
             excluded_blocks_total: register_int_counter_with_registry!(
                 EXCLUDED_BLOCKS_TOTAL,
                 "Own blocks no committed leader output within D rounds",
+                registry,
+            )
+            .unwrap(),
+            decoded_fragments_total: register_int_counter_with_registry!(
+                DECODED_FRAGMENTS_TOTAL,
+                "Fragments decoded from coded symbols",
                 registry,
             )
             .unwrap(),

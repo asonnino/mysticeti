@@ -21,8 +21,9 @@ use crate::{
 pub const PACKET_PAYLOAD: usize = 1380;
 
 /// The header of a fragment on the wire: the block's reference (48 B), the fragment's index and
-/// the block's fragment count (2 B each), and the length of its bytes (8 B).
-pub const FRAGMENT_HEADER: usize = 60;
+/// the block's fragment count (2 B each), the block's length (4 B), and the length of its bytes
+/// (8 B).
+pub const FRAGMENT_HEADER: usize = 64;
 
 /// The block bytes one fragment carries.
 pub const FRAGMENT_BYTES: usize = PACKET_PAYLOAD - FRAGMENT_HEADER;
@@ -32,6 +33,8 @@ pub struct Fragment {
     pub reference: BlockReference,
     pub index: u16,
     pub count: u16,
+    /// The length of the whole block, so that a holder of any fragment knows it.
+    pub len: u32,
     pub bytes: Bytes,
 }
 
@@ -58,15 +61,24 @@ pub fn split(block: &Data<Block>, keep: impl Fn(u16) -> bool) -> Vec<Fragment> {
                 reference: *block.reference(),
                 index,
                 count,
+                len: bytes.len() as u32,
                 bytes: bytes.slice(start..end),
             }
         })
         .collect()
 }
 
+/// The length of fragment `index` of a block of `len` bytes.
+pub fn fragment_len(len: u32, index: u16) -> usize {
+    let start = index as usize * FRAGMENT_BYTES;
+    (len as usize).saturating_sub(start).min(FRAGMENT_BYTES)
+}
+
 /// A block held in part.
 struct Partial {
     parts: Vec<Option<Bytes>>,
+    /// The block's length.
+    len: u32,
     held: usize,
     /// The peer that sent the last fragment, which holds the block.
     from: Authority,
@@ -96,18 +108,24 @@ impl Reassembly {
             reference,
             index,
             count,
+            len,
             bytes,
         } = fragment;
-        if count == 0 || index >= count || bytes.len() > FRAGMENT_BYTES {
+        if count == 0
+            || count != self::count(len as usize)
+            || index >= count
+            || bytes.len() != fragment_len(len, index)
+        {
             self.partials.remove(&reference);
             return Inserted::Rejected;
         }
         let partial = self.partials.entry(reference).or_insert_with(|| Partial {
             parts: vec![None; count as usize],
+            len,
             held: 0,
             from,
         });
-        if partial.parts.len() != count as usize {
+        if partial.parts.len() != count as usize || partial.len != len {
             self.partials.remove(&reference);
             return Inserted::Rejected;
         }
@@ -144,6 +162,13 @@ impl Reassembly {
                 .filter(|index| partial.parts[*index as usize].is_none())
                 .collect(),
         )
+    }
+
+    /// The length of the block of `reference` and the fragments of it held, if it is held in
+    /// part.
+    pub fn held(&self, reference: &BlockReference) -> Option<(u32, &[Option<Bytes>])> {
+        let partial = self.partials.get(reference)?;
+        Some((partial.len, &partial.parts))
     }
 
     /// The blocks held in part, with the peer that sent the last fragment of each, in order.

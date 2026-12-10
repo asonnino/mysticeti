@@ -50,6 +50,18 @@ pub enum Decision {
     IndirectSkip,
 }
 
+/// How a block came to be held whole.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeldVia {
+    /// In one message.
+    Block,
+    /// Put together from fragments received.
+    Fragments,
+    /// Completed by fragments decoded from symbols.
+    Decoded,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum Event {
@@ -69,6 +81,14 @@ pub enum Event {
     Admitted {
         node: Authority,
         block: BlockId,
+        time_ns: u64,
+    },
+    /// `node` first held `block` whole, from `from` by `via` (whether admitted or not).
+    Held {
+        node: Authority,
+        block: BlockId,
+        via: HeldVia,
+        from: Authority,
         time_ns: u64,
     },
     /// `node` output the committed `leader` with `blocks`, in ledger order (the leader's

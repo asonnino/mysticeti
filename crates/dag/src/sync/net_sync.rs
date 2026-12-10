@@ -8,7 +8,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::{
     authority::Authority,
-    block::RoundNumber,
+    block::{Block, BlockReference, RoundNumber},
     committee::Committee,
     committee::Stake,
     config::{AdaptivePull, Design, SyncParameters},
@@ -21,11 +21,15 @@ use crate::{
         syncer::{Syncer, SyncerSignals},
     },
     crypto::CryptoVerifier,
+    data::Data,
+    events::{BlockId, Event, HeldVia},
     metrics::{MessageKind, Metrics},
     storage::BlockReader,
     sync::{
-        fragments::{Inserted, Reassembly},
-        network::{Connection, Network, NetworkMessage},
+        coding::Decoder,
+        fragments::{self, Fragment, Inserted, Reassembly},
+        loss::Loss,
+        network::{Connection, Network, NetworkMessage, Stamp},
         queueing::QueueingMonitor,
         synchronizer::{BlockDisseminator, BlockFetcher, Request, SynchronizerParameters},
     },
@@ -42,8 +46,8 @@ pub const MAXIMUM_FRAGMENT_REQUEST: usize = 1024;
 const FRESH: Duration = Duration::from_millis(100);
 
 /// Whether `block`, sent at `sent_at` by its author, is fresh ([`FRESH`]).
-fn fresh(block: &crate::block::Block, sent_at: Duration) -> bool {
-    sent_at.saturating_sub(block.timestamp()) < FRESH
+fn fresh(block: &crate::block::Block, sent_at: Stamp) -> bool {
+    sent_at.at.saturating_sub(block.timestamp()) < FRESH
 }
 
 pub struct NetworkSyncer<C: Ctx, D: DagConsensus> {
@@ -54,11 +58,12 @@ pub struct NetworkSyncer<C: Ctx, D: DagConsensus> {
 }
 
 pub struct NetworkSyncerInner<C: Ctx, D: DagConsensus> {
+    authority: Authority,
     pub syncer: C::Dispatcher<D>,
     pub block_reader: BlockReader,
     pub notify: Arc<Notify>,
-    committee: Arc<Committee>,
-    quorum_threshold: Stake,
+    pub(crate) committee: Arc<Committee>,
+    pub(crate) quorum_threshold: Stake,
     crypto: CryptoVerifier,
     round_timeout: Duration,
     pub(crate) sync: SyncParameters,
@@ -68,6 +73,11 @@ pub struct NetworkSyncerInner<C: Ctx, D: DagConsensus> {
     pub(crate) queueing: QueueingMonitor,
     /// The blocks held in part, whose missing fragments the pull asks for.
     pub(crate) fragments: std::sync::Mutex<Reassembly>,
+    /// The blocks held whole in recent rounds, and, when the sync parameters configure coding,
+    /// the coded symbols received.
+    pub(crate) decoder: std::sync::Mutex<Decoder>,
+    /// With adaptive coding, the loss estimate and the peers' reports.
+    pub(crate) loss: Option<std::sync::Mutex<Loss>>,
     stop: mpsc::Sender<()>,
 }
 
@@ -107,6 +117,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
         // other calls to send() will block.
         stop_sender.try_send(()).unwrap();
         let inner = Arc::new(NetworkSyncerInner {
+            authority: authority_index,
             notify,
             syncer,
             block_reader,
@@ -124,8 +135,17 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                         .map_or(AdaptivePull::default().base_window_ms, |a| a.base_window_ms),
                 ),
             ),
+            loss: sync.coding.as_ref().and_then(|coding| {
+                let adaptive = coding.adaptive.clone()?;
+                Some(std::sync::Mutex::new(Loss::new(
+                    committee_size,
+                    adaptive,
+                    coding.margin as f64,
+                )))
+            }),
             sync,
             fragments: Default::default(),
+            decoder: std::sync::Mutex::new(Decoder::new(committee_size)),
             stop: stop_sender.clone(),
         });
         let block_fetcher = Arc::new(BlockFetcher::start(
@@ -306,6 +326,18 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                 }
                 NetworkMessage::Block(block, sent_at) => {
                     tracing::debug!("Received {} from {}", block.reference(), peer);
+                    let previous = block
+                        .includes()
+                        .iter()
+                        .filter(|r| r.authority == block.author() && r.round < block.round())
+                        .max_by_key(|r| r.round)
+                        .copied();
+                    let count = fragments::count(block.serialized_bytes().len());
+                    inner.heard(
+                        peer,
+                        sent_at,
+                        Some((*block.reference(), count, count, previous)),
+                    );
                     if block.author() == peer {
                         if fresh(&block, sent_at) {
                             heard = C::timestamp_utc();
@@ -320,7 +352,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                         .as_ref()
                         .is_some_and(|p| p.adaptive.is_some())
                     {
-                        inner.queueing.observe(peer, C::timestamp_utc(), sent_at);
+                        inner.queueing.observe(peer, C::timestamp_utc(), sent_at.at);
                     }
                     if let Err(e) = block.verify(
                         &inner.committee,
@@ -338,9 +370,24 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                         break;
                     }
                     inner.fragments().remove(block.reference());
+                    if !inner.block_reader.block_exists(*block.reference())
+                        && !inner.decoder().holds(block.reference())
+                    {
+                        inner.record_held(&block, HeldVia::Block, peer, &metrics);
+                    }
+                    inner.decoder().note_whole(&block);
                     inner.syncer.add_blocks(vec![block]).await;
+                    // A block held now may let symbols that cover it decode others.
+                    let decoded = inner.decode(&metrics);
+                    if !decoded.is_empty() {
+                        inner.take_fragments(decoded, true, &metrics).await;
+                    }
                 }
                 NetworkMessage::Fragments(fragments, sent_at) => {
+                    let push = fragments
+                        .first()
+                        .map(|f| (f.reference, f.count, fragments.len() as u16, None));
+                    inner.heard(peer, sent_at, push);
                     if fragments
                         .first()
                         .is_some_and(|f| f.reference.authority == peer)
@@ -350,50 +397,33 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                             .as_ref()
                             .is_some_and(|p| p.adaptive.is_some())
                     {
-                        inner.queueing.observe(peer, C::timestamp_utc(), sent_at);
+                        inner.queueing.observe(peer, C::timestamp_utc(), sent_at.at);
                     }
-                    let mut complete = Vec::new();
-                    {
-                        let mut reassembly = inner.fragments();
-                        for fragment in fragments {
-                            if inner.block_reader.block_exists(fragment.reference) {
-                                continue;
-                            }
-                            let reference = fragment.reference;
-                            match reassembly.insert(fragment, peer) {
-                                Inserted::Complete(block) => complete.push(block),
-                                Inserted::Partial => {}
-                                Inserted::Rejected => {
-                                    tracing::warn!("Rejected the fragments of {reference}")
-                                }
-                            }
-                        }
-                    }
-                    // A block put together from fragments of several senders: an incorrect one
-                    // is dropped, without blaming the last sender.
-                    complete.retain(|block| {
-                        let verified = block.verify(
-                            &inner.committee,
-                            inner.quorum_threshold,
-                            &inner.crypto,
-                            inner.design,
-                        );
-                        if let Err(e) = &verified {
-                            tracing::warn!(
-                                "Rejected reassembled block {}: {e:?}",
-                                block.reference()
-                            );
-                        }
-                        verified.is_ok()
-                    });
+                    let fragments = fragments.into_iter().map(|f| (f, peer)).collect();
+                    let complete = inner.take_fragments(fragments, false, &metrics).await;
                     if complete
                         .iter()
                         .any(|block| block.author() == peer && fresh(block, sent_at))
                     {
                         heard = C::timestamp_utc();
                     }
-                    if !complete.is_empty() {
-                        inner.syncer.add_blocks(complete).await;
+                }
+                NetworkMessage::Symbols(symbols, sent_at) => {
+                    inner.heard(peer, sent_at, None);
+                    if inner.sync.coding.is_none() {
+                        continue;
+                    }
+                    {
+                        let mut decoder = inner.decoder();
+                        for symbol in symbols {
+                            if !decoder.add(symbol, peer) {
+                                tracing::warn!("Rejected a malformed symbol from {peer}");
+                            }
+                        }
+                    }
+                    let decoded = inner.decode(&metrics);
+                    if !decoded.is_empty() {
+                        inner.take_fragments(decoded, true, &metrics).await;
                     }
                 }
                 NetworkMessage::RequestFragments(reference, indices) => {
@@ -503,6 +533,157 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
 impl<C: Ctx, D: DagConsensus> NetworkSyncerInner<C, D> {
     pub(crate) fn fragments(&self) -> std::sync::MutexGuard<'_, Reassembly> {
         self.fragments.lock().expect("reassembly poisoned")
+    }
+
+    pub(crate) fn decoder(&self) -> std::sync::MutexGuard<'_, Decoder> {
+        self.decoder.lock().expect("decoder poisoned")
+    }
+
+    /// With adaptive coding, the loss estimate.
+    pub(crate) fn loss(&self) -> Option<std::sync::MutexGuard<'_, Loss>> {
+        self.loss
+            .as_ref()
+            .map(|loss| loss.lock().expect("loss poisoned"))
+    }
+
+    /// The stamp of a message sent now.
+    pub(crate) fn stamp(&self) -> Stamp {
+        Stamp {
+            at: C::timestamp_utc(),
+            report: self.loss().map(|loss| loss.report()),
+        }
+    }
+
+    /// Keep `peer`'s report, and count the fragments of a push from `peer` of its own block
+    /// `reference`: `received` of `count`, with its previous block when it arrived whole.
+    fn heard(
+        &self,
+        peer: Authority,
+        stamp: Stamp,
+        push: Option<(BlockReference, u16, u16, Option<BlockReference>)>,
+    ) {
+        let Some(mut loss) = self.loss() else {
+            return;
+        };
+        if let Some(report) = stamp.report {
+            loss.hear(peer, report);
+        }
+        if let Some((reference, count, received, previous)) = push
+            && reference.authority == peer
+        {
+            loss.pushed(C::timestamp_utc(), reference, count, received, previous);
+        }
+    }
+
+    /// Put `fragments` (each with its sender) into the blocks held in part, and admit the blocks
+    /// completed that verify; then, with coding, decode what the symbols held now determine, and
+    /// take that in too. The blocks completed.
+    async fn take_fragments(
+        &self,
+        fragments: Vec<(Fragment, Authority)>,
+        decoded: bool,
+        metrics: &Metrics,
+    ) -> Vec<Data<Block>> {
+        let mut fragments = fragments;
+        let mut taken = Vec::new();
+        // Decoded fragments may complete blocks that let more be decoded: a few passes.
+        for pass in 0..4 {
+            let mut complete = Vec::new();
+            {
+                let mut reassembly = self.fragments();
+                let decoder = self.decoder();
+                for (fragment, from) in fragments {
+                    // Fragments of a block held whole, admitted or not, are late copies.
+                    if self.block_reader.block_exists(fragment.reference)
+                        || decoder.holds(&fragment.reference)
+                    {
+                        continue;
+                    }
+                    let reference = fragment.reference;
+                    match reassembly.insert(fragment, from) {
+                        Inserted::Complete(block) => complete.push((block, from)),
+                        Inserted::Partial => {}
+                        Inserted::Rejected => {
+                            tracing::warn!("Rejected the fragments of {reference}")
+                        }
+                    }
+                }
+            }
+            // A block put together from fragments of several senders, or decoded: an incorrect
+            // one is dropped, without blaming a sender.
+            complete.retain(|(block, _)| {
+                let verified = block.verify(
+                    &self.committee,
+                    self.quorum_threshold,
+                    &self.crypto,
+                    self.design,
+                );
+                if let Err(e) = &verified {
+                    tracing::warn!("Rejected reassembled block {}: {e:?}", block.reference());
+                }
+                verified.is_ok()
+            });
+            {
+                let mut decoder = self.decoder();
+                for (block, from) in &complete {
+                    let via = if decoded || pass > 0 {
+                        HeldVia::Decoded
+                    } else {
+                        HeldVia::Fragments
+                    };
+                    self.record_held(block, via, *from, metrics);
+                    decoder.note_whole(block);
+                }
+            }
+            let complete: Vec<_> = complete.into_iter().map(|(block, _)| block).collect();
+            if !complete.is_empty() {
+                self.syncer.add_blocks(complete.clone()).await;
+                taken.extend(complete);
+            }
+            fragments = self.decode(metrics);
+            if fragments.is_empty() {
+                break;
+            }
+        }
+        taken
+    }
+
+    /// Record that `block` is held whole, from `from` by `via`.
+    fn record_held(&self, block: &Data<Block>, via: HeldVia, from: Authority, metrics: &Metrics) {
+        metrics.record_event(|| Event::Held {
+            node: self.authority,
+            block: BlockId::from(block.reference()),
+            via,
+            from,
+            time_ns: C::timestamp_utc().as_nanos() as u64,
+        });
+    }
+
+    /// The fragments the symbols held determine, with coding.
+    fn decode(&self, metrics: &Metrics) -> Vec<(Fragment, Authority)> {
+        if self.sync.coding.is_none() {
+            return Vec::new();
+        }
+        let reassembly = self.fragments();
+        let mut decoder = self.decoder();
+        if decoder.is_empty() {
+            return Vec::new();
+        }
+        // A block not held at all is sought once the replica has built a round above it.
+        let overdue = self
+            .block_reader
+            .last_own_block_ref()
+            .map_or(0, |reference| reference.round);
+        let decoded = decoder.solve(
+            &reassembly,
+            |(author, round)| {
+                self.block_reader
+                    .get_blocks_at_authority_round(author, round)
+            },
+            overdue,
+        );
+        metrics.inc_decoded_fragments(decoded.len() as u64);
+        decoded
     }
 
     // Returns None either if channel is closed or NetworkSyncerInner receives stop signal

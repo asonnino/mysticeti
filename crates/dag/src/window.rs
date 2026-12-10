@@ -169,6 +169,66 @@ impl Window {
     }
 }
 
+/// Rows of bits (the slots a coded symbol covers), each run-length encoded as itself or XORed
+/// with the row above, whichever is shorter: the row count, a mask of the rows XORed, the runs.
+pub fn encode_rows(rows: &[Vec<bool>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    varint(&mut out, rows.len() as u64);
+    let mut mask = vec![0u8; rows.len().div_ceil(8)];
+    let mut body = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let plain = run_lengths(row.iter().copied());
+        let xored = (i > 0).then(|| run_lengths(row.iter().zip(&rows[i - 1]).map(|(a, b)| a ^ b)));
+        match xored {
+            Some(xored) if xored.len() < plain.len() => {
+                mask[i / 8] |= 1 << (i % 8);
+                body.extend(xored);
+            }
+            _ => body.extend(plain),
+        }
+    }
+    out.extend(mask);
+    out.extend(body);
+    out
+}
+
+/// The rows of `n` bits [`encode_rows`] encoded; `None` if malformed or above [`MAX_ROWS`].
+pub fn decode_rows(n: usize, bytes: &[u8]) -> Option<Vec<Vec<bool>>> {
+    let mut rest = bytes;
+    let count = read_varint(&mut rest)? as usize;
+    if count > MAX_ROWS {
+        return None;
+    }
+    let (mask, body) = rest.split_at_checked(count.div_ceil(8))?;
+    rest = body;
+    let mut rows = vec![vec![false; n]; count];
+    for i in 0..count {
+        let mut at = 0usize;
+        let mut value = false;
+        while at < n {
+            let run = read_varint(&mut rest)? as usize;
+            if run > n - at {
+                return None;
+            }
+            for bit in &mut rows[i][at..at + run] {
+                *bit = value;
+            }
+            at += run;
+            value = !value;
+        }
+        if mask[i / 8] >> (i % 8) & 1 == 1 {
+            if i == 0 {
+                return None;
+            }
+            let (done, current) = rows.split_at_mut(i);
+            for (bit, above) in current[0].iter_mut().zip(&done[i - 1]) {
+                *bit ^= above;
+            }
+        }
+    }
+    rest.is_empty().then_some(rows)
+}
+
 /// The alternating run lengths of `bits`, starting with a run of zeros, as varints.
 fn run_lengths(bits: impl Iterator<Item = bool>) -> Vec<u8> {
     let mut out = Vec::new();
@@ -213,7 +273,7 @@ pub fn reach(
     out
 }
 
-fn varint(out: &mut Vec<u8>, mut value: u64) {
+pub(crate) fn varint(out: &mut Vec<u8>, mut value: u64) {
     loop {
         let byte = (value & 0x7f) as u8;
         value >>= 7;
@@ -225,7 +285,7 @@ fn varint(out: &mut Vec<u8>, mut value: u64) {
     }
 }
 
-fn read_varint(bytes: &mut &[u8]) -> Option<u64> {
+pub(crate) fn read_varint(bytes: &mut &[u8]) -> Option<u64> {
     let mut value = 0u64;
     for shift in (0..64).step_by(7) {
         let (&byte, rest) = bytes.split_first()?;
@@ -282,6 +342,28 @@ mod tests {
             }
             assert_eq!(Window::decode(20, 50, &includes, &bytes), Some(original));
         }
+    }
+
+    #[test]
+    fn rows_decode_to_themselves() {
+        let full = vec![true; 50];
+        let mut holes = full.clone();
+        holes[3] = false;
+        holes[40] = false;
+        let scattered: Vec<bool> = (0..50).map(|a| a % 3 == 0).collect();
+        for rows in [
+            vec![full.clone(), holes.clone()],
+            vec![scattered, full],
+            vec![],
+        ] {
+            let bytes = encode_rows(&rows);
+            assert_eq!(decode_rows(50, &bytes), Some(rows));
+        }
+        assert!(encode_rows(&[vec![true; 50], holes]).len() <= 10);
+        assert!(
+            decode_rows(50, &[1, 1, 50]).is_none(),
+            "the first row XORed"
+        );
     }
 
     #[test]

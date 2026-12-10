@@ -167,6 +167,7 @@ fn recording_events_without_changing_the_run() {
             recorded.events.iter().filter(move |event| match event {
                 Event::Built { node: n, .. }
                 | Event::Admitted { node: n, .. }
+                | Event::Held { node: n, .. }
                 | Event::Excluded { node: n, .. }
                 | Event::Output { node: n, .. }
                 | Event::Decided { node: n, .. } => *n == node,
@@ -627,6 +628,7 @@ fn the_pull_keeps_a_lossy_network_live() {
             config.replica_parameters.dag.sync = SyncParameters {
                 stream_backlog: true,
                 resubscribe_ms: Some(1000),
+                coding: None,
                 pull: Some(PullParameters {
                     timer_ms: 100,
                     ..Default::default()
@@ -663,6 +665,7 @@ fn the_reactive_build_rule_stops_waiting_for_skipped_leaders() {
         config.replica_parameters.dag.sync = SyncParameters {
             stream_backlog: true,
             resubscribe_ms: Some(1000),
+            coding: None,
             pull: Some(PullParameters {
                 timer_ms: 100,
                 ..Default::default()
@@ -780,6 +783,7 @@ fn a_choppy_network_stays_consistent_and_live() {
     config.replica_parameters.dag.sync = SyncParameters {
         stream_backlog: true,
         resubscribe_ms: Some(1000),
+        coding: None,
         pull: Some(PullParameters {
             timer_ms: 100,
             ..Default::default()
@@ -822,6 +826,7 @@ fn the_adaptive_pull_does_not_flood_a_rejoining_node() {
         config.replica_parameters.dag.sync = SyncParameters {
             stream_backlog: true,
             resubscribe_ms: Some(1000),
+            coding: None,
             pull: Some(PullParameters {
                 timer_ms: 100,
                 adaptive,
@@ -856,6 +861,7 @@ fn the_adaptive_pull_keeps_a_lossy_network_live() {
     config.replica_parameters.dag.sync = SyncParameters {
         stream_backlog: true,
         resubscribe_ms: Some(1000),
+        coding: None,
         pull: Some(PullParameters {
             timer_ms: 100,
             adaptive: Some(AdaptivePull::default()),
@@ -937,6 +943,7 @@ fn the_sparse_design_stays_live_under_loss() {
         config.replica_parameters.dag.sync = SyncParameters {
             stream_backlog: true,
             resubscribe_ms: Some(1000),
+            coding: None,
             pull: Some(PullParameters {
                 timer_ms: 100,
                 adaptive: Some(AdaptivePull::default()),
@@ -1249,5 +1256,92 @@ fn every_design_with_window_bitmaps_passes_under_bursts() {
                 .unwrap();
             assert!(highest > 20, "{protocol}, {design}: round {highest}");
         }
+    }
+}
+
+#[test]
+fn coded_symbols_with_real_payloads_repair_lost_fragments() {
+    // At 2% loss, with coded symbols whose payloads are real XORs of fragments, replicas decode
+    // most of the fragments they lose and pull few; for both rules, sparse K-partial, runs agree.
+    for protocol in ["mysticeti", "blue-bottle-partially-synchronous"] {
+        let run = |coding: &str| {
+            let config: SimulationConfig = serde_yaml::from_str(&format!(
+                indoc! {"
+                committee_size: 10
+                duration_secs: 10
+                rng_seed: 1
+                replica_parameters:
+                  consensus: {{protocol: {}, leader_count: 1}}
+                  dag:
+                    build: reactive
+                    design: {{kpartial: {{depth: 6, sparse: true}}}}
+                    sync:
+                      stream_backlog: true
+                      resubscribe_ms: 1000
+                      pull: {{timer_ms: 100, adaptive: {{}}}}
+                      {}
+                load_generator: {{load: 100, transaction_size: 512, initial_delay: 0s}}
+                uplink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
+                downlink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
+                loss: {{packet_loss: 0.02}}
+            "},
+                protocol, coding
+            ))
+            .unwrap();
+            let result = SimulationRunner::new(config).run().unwrap();
+            assert_eq!(result.outcome, Outcome::Pass, "{protocol}, {coding}");
+            let sum =
+                |f: &dyn Fn(&MetricsSnapshot) -> u64| result.metrics.iter().map(f).sum::<u64>();
+            (
+                sum(&|m| m.scalar_for_test("decoded_fragments_total")),
+                sum(&|m| m.message_bytes_sent(MessageKind::Request)),
+            )
+        };
+        let (decoded, coded_requests) = run("coding: {loss: 0.02, virtual_payload: false}");
+        let (none, pull_requests) = run("");
+        assert_eq!(none, 0);
+        assert!(decoded > 100, "{protocol}: {decoded} fragments decoded");
+        assert!(
+            2 * coded_requests < pull_requests,
+            "{protocol}: request bytes {coded_requests} with symbols, {pull_requests} without"
+        );
+    }
+}
+
+#[test]
+fn every_coding_trigger_decodes_and_passes() {
+    // Each trigger, at 2% loss on sparse K-partial Mysticeti: runs agree and symbols repair.
+    for trigger in ["held", "held-below", "build", "hybrid"] {
+        let config: SimulationConfig = serde_yaml::from_str(&format!(
+            indoc! {"
+            committee_size: 10
+            duration_secs: 10
+            rng_seed: 1
+            replica_parameters:
+              consensus: {{protocol: mysticeti, leader_count: 1}}
+              dag:
+                build: reactive
+                design: {{kpartial: {{depth: 6, sparse: true}}}}
+                sync:
+                  stream_backlog: true
+                  resubscribe_ms: 1000
+                  pull: {{timer_ms: 100, adaptive: {{}}, bitmap: true}}
+                  coding: {{loss: 0.02, trigger: {}, virtual_payload: true}}
+            load_generator: {{load: 100, transaction_size: 512, initial_delay: 0s}}
+            uplink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
+            downlink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
+            loss: {{packet_loss: 0.02}}
+        "},
+            trigger
+        ))
+        .unwrap();
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass, "{trigger}");
+        let decoded: u64 = result
+            .metrics
+            .iter()
+            .map(|m| m.scalar_for_test("decoded_fragments_total"))
+            .sum();
+        assert!(decoded > 100, "{trigger}: {decoded} fragments decoded");
     }
 }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -12,14 +12,15 @@ use tokio::sync::mpsc;
 
 use crate::{
     authority::Authority,
-    block::{BlockReference, RoundNumber},
+    block::{Block, BlockReference, RoundNumber},
     config::Design,
     consensus::DagConsensus,
     context::{Ctx, ctx_select},
     core::core_thread::CoreDispatch,
+    data::Data,
     metrics::{MessageKind, Metrics, SyncRequestFulfilled},
     sync::{
-        fragments,
+        coding, fragments,
         net_sync::{self, NetworkSyncerInner},
         network::NetworkMessage,
         pull_control::PullControl,
@@ -168,7 +169,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                     for claimed in claimed {
                         for vote in inner.block_reader.get_blocks_by_round(claimed.round + 1) {
                             if vote.includes().contains(&claimed) {
-                                let message = NetworkMessage::Block(vote, C::timestamp_utc());
+                                let message = NetworkMessage::Block(vote, inner.stamp());
                                 metrics.observe_message_sent(MessageKind::Response, &message);
                                 sender.send(message).await.ok()?
                             }
@@ -190,7 +191,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                     let message = match block {
                         Some(block) => {
                             let fragments = fragments::split(&block, |i| indices.contains(&i));
-                            NetworkMessage::Fragments(fragments, C::timestamp_utc())
+                            NetworkMessage::Fragments(fragments, inner.stamp())
                         }
                         None => NetworkMessage::BlockNotFound(vec![reference]),
                     };
@@ -209,7 +210,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                 let found = stored_block.is_some();
                 match stored_block {
                     Some(block) => {
-                        let message = NetworkMessage::Block(block, C::timestamp_utc());
+                        let message = NetworkMessage::Block(block, inner.stamp());
                         metrics.observe_message_sent(MessageKind::Response, &message);
                         sender.send(message).await.ok()?
                     }
@@ -223,7 +224,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                 let held = inner.syncer.held_blocks(missing.clone()).await;
                 missing.retain(|reference| !held.iter().any(|b| b.reference() == reference));
                 for block in held {
-                    let message = NetworkMessage::Block(block, C::timestamp_utc());
+                    let message = NetworkMessage::Block(block, inner.stamp());
                     metrics.observe_message_sent(MessageKind::Response, &message);
                     sender.send(message).await.ok()?
                 }
@@ -308,7 +309,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                     return Some(());
                 }
                 round = block.round();
-                let message = NetworkMessage::Block(block, C::timestamp_utc());
+                let message = NetworkMessage::Block(block, inner.stamp());
                 metrics.observe_message_sent(MessageKind::Push, &message);
                 to.send(message).await.ok()?;
             }
@@ -330,7 +331,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             let full = blocks.len() == batch_size;
             for block in blocks {
                 round = block.round();
-                let message = NetworkMessage::Block(block, C::timestamp_utc());
+                let message = NetworkMessage::Block(block, inner.stamp());
                 metrics.observe_message_sent(MessageKind::Push, &message);
                 to.send(message).await.ok()?;
             }
@@ -374,7 +375,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                 .get_others_blocks(round, author, batch_size);
             for block in blocks {
                 round = block.round();
-                let message = NetworkMessage::Block(block, C::timestamp_utc());
+                let message = NetworkMessage::Block(block, inner.stamp());
                 metrics.observe_message_sent(MessageKind::Relay, &message);
                 to.send(message).await.ok()?;
             }
@@ -444,6 +445,27 @@ struct BlockFetcherWorker<C: Ctx, D: DagConsensus> {
     pulls: HashMap<Want, Pull>,
     /// The pull's congestion control, when it is adaptive.
     control: Option<PullControl>,
+    /// The coded symbols sent, when the sync parameters configure coding.
+    symbols: SymbolSender,
+}
+
+/// What the sender of coded symbols keeps.
+#[derive(Default)]
+struct SymbolSender {
+    /// The batches sent on a trigger: the round, and whether on building it (else on holding
+    /// whole blocks of it from `f + 1` other authors).
+    triggered: BTreeSet<(RoundNumber, bool)>,
+    /// When each block held whole was first seen, for the recent arrivals.
+    seen: HashMap<BlockReference, Duration>,
+    /// When symbols were last sent.
+    last_sent: Duration,
+    /// The wait before the next idle batch; it doubles after each.
+    idle_wait: Option<Duration>,
+    /// The batches sent, which vary the seeds.
+    batches: u64,
+    /// The place among the peers of the next symbol's receiver: symbols go to the peers in turn,
+    /// each sender starting at its own place.
+    next_peer: Option<usize>,
 }
 
 /// What the pull is after.
@@ -512,6 +534,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             enable,
             pulls: Default::default(),
             control,
+            symbols: Default::default(),
         }
     }
 
@@ -561,6 +584,12 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
         };
         let now = C::timestamp_utc();
         let state = self.inner.syncer.pull_state().await;
+        // The blocks held whole are kept a few rounds, for late fragments and for coding.
+        let keep = self.inner.sync.coding.as_ref().map_or(8, |c| c.keep_rounds);
+        self.inner
+            .decoder()
+            .prune_below(state.quorum_round.saturating_sub(keep));
+        self.send_symbols(state.quorum_round, now);
         let wants: Vec<(Want, Vec<Authority>)> = state
             .missing
             .into_iter()
@@ -589,12 +618,14 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
         // The blocks held in part are wanted too, from the peer that sent their fragments first:
         // a block may be referenced by no block held yet. Those the pull would no longer ask for
         // are dropped.
+        let mut partial: HashSet<BlockReference> = HashSet::new();
         {
             let mut reassembly = self.inner.fragments();
             if let Some(depth) = pull.depth {
                 reassembly.prune_below(state.lowest_undecided.saturating_sub(depth));
             }
             for (reference, from) in reassembly.partials() {
+                partial.insert(reference);
                 match wants
                     .iter_mut()
                     .find(|(want, _)| *want == Want::Block(reference))
@@ -651,12 +682,20 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                 self.pulls.remove(&want);
                 continue;
             }
+            // With coding, a block held in part waits for its repair deadline: symbols may
+            // complete it.
+            let repairing = self.inner.sync.coding.is_some()
+                && matches!(want, Want::Block(reference) if partial.contains(&reference));
+            let first = match &self.inner.sync.coding {
+                Some(coding) if repairing => Duration::from_millis(coding.repair_ms),
+                _ => timer,
+            };
             let entry = self.pulls.entry(want).or_insert(Pull {
                 tries: 0,
-                next_at: now + timer,
+                next_at: now + first,
                 sent_at: now,
             });
-            let old = want.round() + 2 <= state.quorum_round;
+            let old = want.round() + 2 <= state.quorum_round && !repairing;
             if (state.behind || old) && entry.tries == 0 {
                 entry.next_at = entry.next_at.min(now);
             }
@@ -700,6 +739,21 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             };
             if let Some(budget) = budget.as_mut() {
                 *budget -= 1;
+            }
+            // With adaptive coding, a first pull of a block that symbols covered is a miss:
+            // they were too few to decode it.
+            let slot = match want {
+                Want::Block(reference) => Some((reference.authority, reference.round)),
+                Want::Slot(_, author, round) => Some((author, round)),
+                Want::Votes(_) => None,
+            };
+            if tries == 0
+                && !state.behind
+                && let Some(slot) = slot
+                && let Some(mut loss) = self.inner.loss()
+                && self.inner.decoder().covers(&slot)
+            {
+                loss.miss();
             }
             requests.entry(peer).or_default().push(want);
         }
@@ -819,6 +873,216 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                 }
             }
         }
+    }
+
+    /// Send coded symbols, with coding: over the blocks held whole of the rounds `span - 1`
+    /// below each round of which `f + 1` other authors' blocks are newly held whole, and the
+    /// recent arrivals; or, after an idle wait, over the quorum round and the round above.
+    fn send_symbols(&mut self, quorum_round: RoundNumber, now: Duration) {
+        let Some(coding) = self.inner.sync.coding.clone() else {
+            return;
+        };
+        if let Some(mut loss) = self.inner.loss() {
+            loss.quorum(quorum_round);
+        }
+        let lowest = quorum_round.saturating_sub(coding.keep_rounds);
+        let mut held = self.inner.decoder().whole_between(lowest, quorum_round + 2);
+        for round in lowest..=quorum_round + 2 {
+            held.extend(self.inner.block_reader.get_blocks_by_round(round));
+        }
+        held.sort_by_key(|block| *block.reference());
+        held.dedup_by_key(|block| *block.reference());
+        for block in &held {
+            self.symbols.seen.entry(*block.reference()).or_insert(now);
+        }
+        self.symbols
+            .seen
+            .retain(|reference, _| reference.round >= lowest);
+        self.symbols.triggered.retain(|(round, _)| *round >= lowest);
+        let committee = &self.inner.committee;
+        let validity = committee.total_stake() - self.inner.quorum_threshold + 1;
+        let mut by_round: BTreeMap<RoundNumber, BTreeSet<Authority>> = BTreeMap::new();
+        for block in &held {
+            if block.author() != self.id {
+                by_round
+                    .entry(block.round())
+                    .or_default()
+                    .insert(block.author());
+            }
+        }
+        use crate::config::CodingTrigger;
+        // The batches due: (round, on building it, highest round covered, lowest).
+        let mut batches: Vec<(RoundNumber, bool, RoundNumber, RoundNumber)> = Vec::new();
+        if matches!(coding.trigger, CodingTrigger::Build | CodingTrigger::Hybrid)
+            && let Some(own) = self.inner.block_reader.last_own_block_ref()
+            && own.round > coding.span
+            && !self.symbols.triggered.contains(&(own.round, true))
+        {
+            batches.push((own.round, true, own.round - 1, own.round - coding.span));
+        }
+        if coding.trigger != CodingTrigger::Build {
+            for (round, authors) in &by_round {
+                let stake: u64 = authors
+                    .iter()
+                    .map(|a| committee.get_stake(*a).unwrap_or(0))
+                    .sum();
+                if *round >= coding.span
+                    && stake >= validity
+                    && !self.symbols.triggered.contains(&(*round, false))
+                {
+                    let (high, low) = match coding.trigger {
+                        CodingTrigger::Held => (*round, *round + 1 - coding.span),
+                        CodingTrigger::HeldBelow => (*round - 1, *round - coding.span),
+                        _ => (*round, *round),
+                    };
+                    batches.push((*round, false, high, low));
+                }
+            }
+        }
+        if !batches.is_empty() {
+            self.symbols.idle_wait = None;
+            for (round, build, high, low) in batches {
+                self.symbols.triggered.insert((round, build));
+                self.send_batch(&coding, &held, high, low, lowest, u64::from(build), now);
+            }
+            return;
+        }
+        let wait = self
+            .symbols
+            .idle_wait
+            .unwrap_or(Duration::from_millis(coding.idle_ms));
+        if now >= self.symbols.last_sent + wait {
+            let top = quorum_round + 1;
+            self.send_batch(&coding, &held, top, quorum_round, lowest, 2, now);
+            self.symbols.last_sent = now;
+            self.symbols.idle_wait = Some((wait * 2).min(Duration::from_secs(2)));
+        }
+    }
+
+    /// One batch of symbols over the blocks of `held` from `full` to `top`, and those of older
+    /// rounds down to `lowest` first seen within `recent_ms`; `kind` tells apart the batches
+    /// over the same rounds sent at different triggers.
+    #[allow(clippy::too_many_arguments)]
+    fn send_batch(
+        &mut self,
+        coding: &crate::config::Coding,
+        held: &[Data<Block>],
+        top: RoundNumber,
+        full: RoundNumber,
+        lowest: RoundNumber,
+        kind: u64,
+        now: Duration,
+    ) {
+        // Older blocks first seen since the last batch, less `recent_ms`: each block held is
+        // covered at least once, however late it comes.
+        let since = self
+            .symbols
+            .last_sent
+            .min(now.saturating_sub(Duration::from_millis(coding.recent_ms)))
+            .saturating_sub(Duration::from_millis(coding.recent_ms));
+        let blocks: Vec<Data<Block>> = held
+            .iter()
+            .filter(|block| {
+                let round = block.round();
+                (full..=top).contains(&round)
+                    || (round >= lowest
+                        && round < full
+                        && self
+                            .symbols
+                            .seen
+                            .get(block.reference())
+                            .is_some_and(|seen| *seen >= since))
+            })
+            .cloned()
+            .collect();
+        let Some(bottom) = blocks.iter().map(|block| block.round()).min() else {
+            return;
+        };
+        let n = self.inner.committee.len();
+        let (covered, slots, counts) = coding::cover(&blocks, top, bottom, n);
+        let fragments = coding::fragment_count(&covered);
+        let mut peers: Vec<Authority> = self
+            .senders
+            .keys()
+            .copied()
+            .filter(|peer| *peer != self.id)
+            .collect();
+        if peers.is_empty() {
+            return;
+        }
+        peers.sort();
+        // With adaptive coding, each receiver its share of what its report asks for; the
+        // offset is the same at every sender, so the shares add up.
+        let shares: Option<Vec<(Authority, u64)>> = self.inner.loss().map(|loss| {
+            let offset = top * 3 + kind;
+            let live = loss.live(now, self.id, n - 1);
+            peers
+                .iter()
+                .map(|peer| {
+                    let (p, m) = loss.plan_for(*peer);
+                    let position = (peer.index() + n - self.id.index() - 1) % n;
+                    let k =
+                        crate::sync::loss::share(p, m, fragments, position, n - 1, live, offset);
+                    (*peer, k)
+                })
+                .collect()
+        });
+        let count = match &shares {
+            Some(shares) => shares.iter().map(|(_, k)| k).sum(),
+            None => coding::poisson_q999(coding.loss * fragments as f64) + coding.margin,
+        };
+        if count == 0 {
+            return;
+        }
+        let batch = self.symbols.batches;
+        self.symbols.batches += 1;
+        let seeds = (0..count).map(|i| {
+            (self.id.index() as u64) << 48 ^ top << 20 ^ batch << 8 ^ i ^ 0x5eed_0000_0000_0000
+        });
+        let covered = Arc::new(covered);
+        let symbols = coding::encode(
+            &covered,
+            &slots,
+            &counts,
+            top,
+            seeds,
+            !coding.virtual_payload,
+        );
+        let mut by_peer: BTreeMap<Authority, Vec<coding::Symbol>> = BTreeMap::new();
+        match shares {
+            Some(shares) => {
+                let mut symbols = symbols.into_iter();
+                for (peer, k) in shares {
+                    by_peer
+                        .entry(peer)
+                        .or_default()
+                        .extend(symbols.by_ref().take(k as usize));
+                }
+            }
+            None => {
+                let start = *self.symbols.next_peer.get_or_insert(self.id.index());
+                let sent = symbols.len();
+                for (i, symbol) in symbols.into_iter().enumerate() {
+                    let peer = peers[(start + i) % peers.len()];
+                    by_peer.entry(peer).or_default().push(symbol);
+                }
+                self.symbols.next_peer = Some((start + sent) % peers.len());
+            }
+        }
+        by_peer.retain(|_, symbols| !symbols.is_empty());
+        for (peer, symbols) in by_peer {
+            let Some(sender) = self.senders.get(&peer) else {
+                continue;
+            };
+            let Ok(permit) = sender.try_reserve() else {
+                continue;
+            };
+            let message = NetworkMessage::Symbols(symbols, self.inner.stamp());
+            self.metrics
+                .observe_message_sent(MessageKind::Symbol, &message);
+            permit.send(message);
+        }
+        self.symbols.last_sent = now;
     }
 
     async fn sync_strategy(&mut self) {
