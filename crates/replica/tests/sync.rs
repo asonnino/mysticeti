@@ -7,6 +7,7 @@ mod common;
 
 use common::committee_and_cores;
 use dag::{
+    consensus::Linearizer,
     context::TokioCtx,
     core::block_handler::CommitHandler,
     metrics::Metrics,
@@ -25,12 +26,14 @@ async fn test_network_sync() {
         let commit_handler = CommitHandler::new(
             core.block_handler().transaction_time.clone(),
             Metrics::new_for_test(0),
+            Linearizer::new(),
         );
         let network_syncer = NetworkSyncer::start(
             network,
             core,
             Duration::from_secs(1),
             false,
+            Default::default(),
             commit_handler,
             Metrics::new_for_test(0),
             None,
@@ -62,6 +65,7 @@ async fn test_network_sync_with_commit_consumer() {
         let commit_handler = CommitHandler::new(
             core.block_handler().transaction_time.clone(),
             Metrics::new_for_test(0),
+            Linearizer::new(),
         );
         let (sender, receiver) = mpsc::channel(1024);
         receivers.push(receiver);
@@ -70,6 +74,7 @@ async fn test_network_sync_with_commit_consumer() {
             core,
             Duration::from_secs(1),
             false,
+            Default::default(),
             commit_handler,
             Metrics::new_for_test(0),
             Some(sender),

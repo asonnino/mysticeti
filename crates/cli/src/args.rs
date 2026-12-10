@@ -141,6 +141,9 @@ pub struct LocalTestbedArgs {
     /// be many GB.
     #[arg(long, requires = "output_dir")]
     pub export_dag: bool,
+    /// Record every replica's events to `<output_dir>/events.ndjson`, for `scripts/sparse`.
+    #[arg(long, requires = "output_dir")]
+    pub record_events: bool,
 }
 
 #[derive(clap::Args)]

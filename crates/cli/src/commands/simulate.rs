@@ -96,6 +96,9 @@ pub async fn simulate(
             if export_dag {
                 exporter.write_commit_log(&result.storages, index + 1, total, name.as_deref())?;
             }
+            if !result.events.is_empty() {
+                exporter.write_events(&result.events, index + 1, total, name.as_deref())?;
+            }
             exporter.write_run_result(&result, index + 1, total, name.as_deref())?;
         }
     }

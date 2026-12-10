@@ -92,11 +92,14 @@ impl CryptoEngine {
     /// Signs the block fields and returns the signature and digest. Hashes the fields once to
     /// produce the content hash, signs it, then derives the full digest
     /// `H(content_hash || signature)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn sign(
         &self,
         authority: Authority,
         round: RoundNumber,
         includes: &[BlockReference],
+        claims: &[BlockReference],
+        window: &[u8],
         transactions: &[Transaction],
         timestamp_ns: u64,
     ) -> (SignatureBytes, BlockDigest) {
@@ -106,7 +109,15 @@ impl CryptoEngine {
                 BlockDigest::synthetic(round, authority),
             );
         }
-        let content_hash = BlockDigest::new(authority, round, includes, transactions, timestamp_ns);
+        let content_hash = BlockDigest::new(
+            authority,
+            round,
+            includes,
+            claims,
+            window,
+            transactions,
+            timestamp_ns,
+        );
         let signature = self.signer.sign(content_hash.as_ref());
         let digest = content_hash.with_signature(&signature);
         (signature, digest)
@@ -131,6 +142,8 @@ impl CryptoVerifier {
             block.author(),
             block.round(),
             block.includes(),
+            block.claims(),
+            block.window_bytes(),
             block.transactions(),
             block.timestamp_ns(),
         );

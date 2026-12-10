@@ -54,6 +54,11 @@ impl Committee {
         self.total_stake
     }
 
+    /// The stake `total - quorum + 1`: any authors holding it include one in every `quorum`.
+    pub fn validity_threshold(&self, quorum: Stake) -> Stake {
+        self.total_stake - quorum + 1
+    }
+
     pub fn get_stake(&self, authority: Authority) -> Option<Stake> {
         self.authorities
             .get(authority.index())

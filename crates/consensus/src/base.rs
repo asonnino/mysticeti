@@ -3,6 +3,8 @@
 
 use std::{
     borrow::Borrow,
+    cell::RefCell,
+    collections::HashMap,
     fmt::{self, Display},
     sync::Arc,
 };
@@ -29,16 +31,26 @@ use dag::{
 /// (idempotent) to determine whether a leader can be
 /// committed or skipped.
 pub(crate) struct BaseCommitter {
-    committee: Arc<Committee>,
-    block_reader: BlockReader,
+    pub(crate) committee: Arc<Committee>,
+    pub(crate) block_reader: BlockReader,
     leader_elector: LeaderElector,
     direct_commit_quorum: Stake,
     direct_skip_quorum: Stake,
     certificate_quorum: Stake,
     fast_path: Option<FastPath>,
-    anchor_link_size: Stake,
+    pub(crate) anchor_link_size: Stake,
+    /// The K-partial rule (`crate::sparse`), with the depth K of windows and the `f + c + 1`
+    /// authors that reach an anchor point; the stock rule when unset.
+    kpartial: Option<(u64, Stake)>,
+    /// Memo of the slots the K-partial rule decided from an anchor, keyed by the anchor and
+    /// the slot: a decision taken on what a node holds stands as it holds more.
+    pub(crate) sparse_decided:
+        RefCell<HashMap<(BlockReference, Authority, RoundNumber), LeaderStatus>>,
     pub(crate) wave: Wave,
     leader_offset: RoundNumber,
+    /// Memo of [`BaseCommitter::find_support`], keyed by the block searched from and the
+    /// slot: blocks are immutable, so the answer never changes.
+    support: RefCell<HashMap<(BlockReference, Authority, RoundNumber), Option<BlockReference>>>,
 }
 
 impl BaseCommitter {
@@ -65,11 +77,32 @@ impl BaseCommitter {
                 protocol.merged_certificates,
             ),
             leader_offset,
+            support: RefCell::default(),
+            kpartial: None,
+            sparse_decided: RefCell::default(),
         }
     }
 
+    /// Decide by the K-partial rule, with windows to depth `depth`, an anchor point reached by
+    /// `validity` (`f + c + 1`) authors.
+    pub(crate) fn set_kpartial(&mut self, depth: u64, validity: Stake) {
+        self.kpartial = Some((depth, validity));
+        // The K-partial rule has no fast path.
+        self.fast_path = None;
+    }
+
+    /// Forget the memoised supports of slots below `round`, which are no longer queried.
+    pub(crate) fn prune_below(&self, round: RoundNumber) {
+        self.support
+            .borrow_mut()
+            .retain(|&(_, _, slot_round), _| slot_round >= round);
+        self.sparse_decided
+            .borrow_mut()
+            .retain(|&(_, _, slot_round), _| slot_round >= round);
+    }
+
     #[cfg(test)]
-    fn new_for_test(
+    pub(crate) fn new_for_test(
         committee: &Arc<Committee>,
         block_reader: BlockReader,
         wave_length: RoundNumber,
@@ -86,7 +119,7 @@ impl BaseCommitter {
             anchor_link_size: 1,
             wave_length,
             merged_certificates: wave_length == 2,
-            leader_count: std::num::NonZeroUsize::new(1).unwrap(),
+            leader_count: std::num::NonZeroUsize::MIN,
             pipeline: false,
             leader_wait: false,
             require_crypto: false,
@@ -131,6 +164,21 @@ impl BaseCommitter {
         if from.round() < round {
             return None;
         }
+        let key = (*from.reference(), author, round);
+        if let Some(support) = self.support.borrow().get(&key) {
+            return *support;
+        }
+        let support = self.search_support((author, round), from);
+        self.support.borrow_mut().insert(key, support);
+        support
+    }
+
+    /// The depth-first search behind [`BaseCommitter::find_support`].
+    fn search_support(
+        &self,
+        (author, round): (Authority, RoundNumber),
+        from: &Data<Block>,
+    ) -> Option<BlockReference> {
         for include in from.includes() {
             // Weak links may point to blocks with lower round numbers than strong links.
             if include.round() < round {
@@ -153,6 +201,9 @@ impl BaseCommitter {
     /// Check whether the specified block (`potential_certificate`) is a vote for
     /// the specified leader (`leader_block`).
     fn is_vote(&self, potential_vote: &Data<Block>, leader_block: &Data<Block>) -> bool {
+        if self.kpartial.is_some() {
+            return crate::sparse::sparse_votes(potential_vote, leader_block.reference());
+        }
         let (author, round) = leader_block.author_round();
         self.find_support((author, round), potential_vote) == Some(*leader_block.reference())
     }
@@ -180,13 +231,20 @@ impl BaseCommitter {
         false
     }
 
-    /// Check whether the specified decision-round block references a certificate for
-    /// `leader_block` (the vote-and-certify pattern).
+    /// Whether `decision_block` claims `leader_block` or references a certificate for it.
     fn carries_certificate(
         &self,
         decision_block: &Data<Block>,
         leader_block: &Data<Block>,
     ) -> bool {
+        if decision_block.claims().contains(leader_block.reference()) {
+            tracing::trace!("[{self}] {decision_block:?} claims {leader_block:?}");
+            return true;
+        }
+        if self.kpartial.is_some() {
+            // Under the K-partial rule the certificates of the three-round row are claims.
+            return false;
+        }
         let votes = decision_block.includes().iter().map(|reference| {
             self.block_reader
                 .get_block(*reference)
@@ -205,12 +263,15 @@ impl BaseCommitter {
     /// graded indirect rule: commit the leader block with a certified link to the
     /// anchor; else, for fast-path protocols, commit the leader block backed by a weak
     /// quorum of anchor-linked votes; else skip the target leader.
-    fn decide_leader_from_anchor(
+    pub(crate) fn decide_leader_from_anchor(
         &self,
         anchor: &Data<Block>,
         leader: Authority,
         leader_round: RoundNumber,
     ) -> LeaderStatus {
+        if let Some((depth, validity)) = self.kpartial {
+            return self.sparse_decide_from_anchor(anchor, leader, leader_round, depth, validity);
+        }
         // Get the block(s) proposed by the leader. There could be more than one leader block
         // per round (produced by a Byzantine leader).
         let leader_blocks = self
@@ -286,10 +347,17 @@ impl BaseCommitter {
         let mut aggregator = StakeAggregator::new(self.direct_skip_quorum);
         for voting_block in voting_blocks {
             let voter = voting_block.reference().authority;
-            if self
-                .find_support((leader, leader_round), voting_block)
-                .is_none()
-            {
+            let blames = if self.kpartial.is_some() {
+                // A block one round above that references no candidate of the slot.
+                !voting_block
+                    .includes()
+                    .iter()
+                    .any(|r| r.authority == leader && r.round == leader_round)
+            } else {
+                self.find_support((leader, leader_round), voting_block)
+                    .is_none()
+            };
+            if blames {
                 tracing::trace!(
                     "[{self}] {voting_block:?} is a blame for leader {}",
                     leader.with_round(leader_round)
@@ -622,6 +690,38 @@ mod tests {
             .unwrap();
 
         assert!(committer.carries_certificate(&certificate_candidate, &leader_block));
+    }
+
+    /// A decision-round block that claims the leader carries a certificate for it, whatever
+    /// it references.
+    #[test]
+    fn a_claim_carries_a_certificate() {
+        let committee = committee(4);
+        let mut storage = Storage::new_for_test(&committee);
+        build_dag(&committee, &mut storage, None, 4);
+        let committer =
+            BaseCommitter::new_for_test(&committee, storage.block_reader().clone(), 3, 0);
+        let reader = storage.block_reader();
+        let leader_block = reader
+            .get_blocks_at_authority_round(Authority::from(0u64), 3)
+            .into_iter()
+            .next()
+            .unwrap();
+        // A block of round 5 on its author's own block of round 4 alone: one vote, short of the
+        // certificate quorum.
+        let own = *reader
+            .get_blocks_at_authority_round(Authority::from(1u64), 4)
+            .into_iter()
+            .next()
+            .unwrap()
+            .reference();
+        let bare = Data::new(Block::new_for_test(Authority::from(1u64), 5, vec![own]));
+        assert!(!committer.carries_certificate(&bare, &leader_block));
+        let claiming = Data::new(
+            Block::new_for_test(Authority::from(1u64), 5, vec![own])
+                .with_claims(vec![*leader_block.reference()]),
+        );
+        assert!(committer.carries_certificate(&claiming, &leader_block));
     }
 
     /// `enough_leader_blame` is `true` when every non-leader voter omits the leader.

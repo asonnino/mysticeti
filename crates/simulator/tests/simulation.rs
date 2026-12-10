@@ -1,23 +1,32 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+mod common;
+
 use std::{
+    collections::HashMap,
     num::{NonZeroU64, NonZeroUsize},
     ops::Range,
     path::PathBuf,
 };
 
+use common::{SPARSE, both_rules, commits};
 use consensus::protocol::ConsensusProtocol;
 use dag::authority::Authority;
-use dag::config::ImportExport;
-use dag::metrics::{BlockKind, MetricsSnapshot};
+use dag::config::{
+    AdaptivePull, BuildRule, Coding, CodingTrigger, Design, ImportExport, PullParameters,
+    SyncParameters,
+};
+use dag::events::Event;
+use dag::metrics::{BlockKind, MessageKind, MetricsSnapshot};
 use dag::test_util::committee;
-use indoc::indoc;
-use replica::config::ReplicaParameters;
-use replica::result::Outcome;
+use indoc::{formatdoc, indoc};
+use replica::config::{LoadGeneratorConfig, ReplicaParameters};
+use replica::result::{Outcome, RunResult};
 use simulator::{
-    ExponentialJitter, Geography, LatencyModel, NetworkTopology, SimulatedNetwork,
-    SimulationConfig, SimulationMode, SimulationRunner, UniformLatency,
+    Bursts, DelayStep, ExponentialJitter, Geography, LatencyModel, LossConfig, NetworkTopology,
+    NodeLoss, SimulatedNetwork, SimulationConfig, SimulationMode, SimulationRunner, UniformLatency,
+    UplinkConfig, config::Crash,
 };
 
 #[test]
@@ -126,6 +135,87 @@ fn sampling_snapshots_without_changing_the_run() {
         let streams = [sampled.iter_commits(), unsampled.iter_commits()];
         assert_eq!(Outcome::from(streams.into_iter()), Outcome::Pass);
     }
+}
+
+#[test]
+fn recording_events_without_changing_the_run() {
+    let run = |record_events| {
+        let config = SimulationConfig {
+            duration_secs: 5,
+            record_events,
+            ..Default::default()
+        };
+        SimulationRunner::new(config).run().unwrap()
+    };
+    let plain = run(false);
+    assert!(plain.events.is_empty());
+    let recorded = run(true);
+    assert_eq!(commits(&recorded), commits(&plain));
+
+    let built: std::collections::HashSet<_> = recorded
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Built { block, .. } => Some(block.clone()),
+            _ => None,
+        })
+        .collect();
+    for (node, committed) in commits(&recorded).into_iter().enumerate() {
+        let node = Authority::from(node);
+        let mine = || {
+            recorded.events.iter().filter(move |event| match event {
+                Event::Built { node: n, .. }
+                | Event::Admitted { node: n, .. }
+                | Event::Held { node: n, .. }
+                | Event::Excluded { node: n, .. }
+                | Event::Output { node: n, .. }
+                | Event::Decided { node: n, .. } => *n == node,
+            })
+        };
+        // Every slot committed is decided once, and its block was built.
+        let decided_commits: Vec<_> = mine()
+            .filter_map(|event| match event {
+                Event::Decided { block, .. } => block.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(decided_commits.len(), committed, "node {node}");
+        assert!(decided_commits.iter().all(|block| built.contains(block)));
+        // The node admits blocks of other authors, each only once.
+        let admitted: Vec<_> = mine()
+            .filter_map(|event| match event {
+                Event::Admitted { block, .. } if block.author != node => Some(block.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(!admitted.is_empty(), "node {node}");
+        let distinct: std::collections::HashSet<_> = admitted.iter().collect();
+        assert_eq!(distinct.len(), admitted.len(), "node {node}");
+    }
+}
+
+#[test]
+fn a_slow_uplink_slows_the_rounds() {
+    let commits = |uplink| {
+        let config = SimulationConfig {
+            duration_secs: 5,
+            uplink,
+            ..Default::default()
+        };
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+        result.storages[0].iter_commits().count()
+    };
+    let unlimited = commits(None);
+    let fast = commits(Some(UplinkConfig::new(1000.0)));
+    let slow = commits(Some(UplinkConfig::new(1.0)));
+    // At 1 Gb/s a block of a few hundred bytes leaves in microseconds; at 1 Mb/s, sending it to
+    // nine peers takes tens of milliseconds a round.
+    assert!(
+        fast + 2 >= unlimited,
+        "{fast} commits at 1 Gb/s, {unlimited} unlimited"
+    );
+    assert!(slow < fast, "{slow} commits at 1 Mb/s, {fast} at 1 Gb/s");
 }
 
 #[test]
@@ -523,4 +613,561 @@ fn network_partition() {
     let results = runner.run().unwrap();
 
     assert_ne!(results.outcome, Outcome::Diverged);
+}
+
+/// The pull with a 100 ms timer, resubscriptions after 1 s and the backlog streamed.
+fn pulled(adaptive: Option<AdaptivePull>) -> SyncParameters {
+    SyncParameters {
+        stream_backlog: true,
+        resubscribe_ms: Some(1000),
+        pull: Some(PullParameters {
+            timer_ms: 100,
+            adaptive,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The highest round of a block built in the run.
+fn highest_round(result: &RunResult<SimulationConfig>) -> u64 {
+    result
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Built { block, .. } => Some(block.round),
+            _ => None,
+        })
+        .max()
+        .unwrap()
+}
+
+/// Sparse K-partial at depth 6 under `protocol`, with the reactive build rule, the adaptive pull,
+/// load and 1 Gb/s links, plus the top-level keys of `extra`.
+fn sparse_config(protocol: &str, extra: &str) -> SimulationConfig {
+    let base = formatdoc! {"
+        rng_seed: 1
+        replica_parameters:
+          consensus: {{protocol: {protocol}, leader_count: 1}}
+          dag:
+            build: reactive
+            design: {{kpartial: {{depth: 6, sparse: true}}}}
+            sync: {{stream_backlog: true, resubscribe_ms: 1000, pull: {{timer_ms: 100, adaptive: {{}}}}}}
+        load_generator: {{load: 100, transaction_size: 512, initial_delay: 0s}}
+        uplink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
+        downlink: {{rate_mbps: 1000, buffer_bytes: 4000000}}
+    "};
+    serde_yaml::from_str(&(base + extra)).unwrap()
+}
+
+#[test]
+fn the_pull_keeps_a_lossy_network_live() {
+    let run = |build, sync| {
+        let mut config = SimulationConfig {
+            loss: Some(LossConfig::new(0.01)),
+            ..Default::default()
+        };
+        config.replica_parameters.dag.build = build;
+        config.replica_parameters.dag.sync = sync;
+        let result = SimulationRunner::new(config).run().unwrap();
+        (result.outcome, result.storages[0].iter_commits().count())
+    };
+    // At 1% packet loss the stock fetcher waits 15 s for each lost block; the pull asks the
+    // holders within about a round.
+    let (outcome, stock) = run(BuildRule::Stock, SyncParameters::default());
+    assert_ne!(outcome, Outcome::Diverged);
+    let (outcome, fixed) = run(BuildRule::Stock, pulled(None));
+    assert_ne!(outcome, Outcome::Diverged);
+    assert!(
+        fixed > 5 * stock.max(1),
+        "{fixed} commits with the pull, {stock} without"
+    );
+    let (outcome, adaptive) = run(BuildRule::Reactive, pulled(Some(AdaptivePull::default())));
+    assert_eq!(outcome, Outcome::Pass);
+    assert!(adaptive > 50, "{adaptive} commits with the adaptive pull");
+}
+
+#[test]
+fn the_reactive_build_rule_stops_waiting_for_skipped_leaders() {
+    let commits = |build: BuildRule| {
+        let mut config = SimulationConfig {
+            loss: Some(LossConfig::new(0.002)),
+            ..Default::default()
+        };
+        config.replica_parameters.consensus = ConsensusProtocol::Mysticeti {
+            leader_count: NonZeroUsize::MIN,
+        };
+        config.replica_parameters.dag.build = build;
+        config.replica_parameters.dag.sync = pulled(None);
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+        result.storages[0].iter_commits().count()
+    };
+    // Under loss a lagging leader can jump a round; the stock rule then waits out the round
+    // timeout for a leader block that will never exist.
+    let stock = commits(BuildRule::Stock);
+    let reactive = commits(BuildRule::Reactive);
+    assert!(
+        10 * reactive > 11 * stock,
+        "{reactive} commits with the reactive rule, {stock} with the stock rule"
+    );
+}
+
+#[test]
+fn a_choppy_network_stays_consistent_and_live() {
+    let mut config = SimulationConfig {
+        committee_size: 7,
+        loss: Some(LossConfig {
+            nodes: vec![NodeLoss {
+                node: 2,
+                sender: 0.0,
+                receiver: 0.3,
+                from_secs: 5.0,
+                until_secs: Some(10.0),
+            }],
+            bursts: Some(Bursts {
+                good_secs: 2.0,
+                bad_secs: 0.2,
+                bad_loss: 0.5,
+            }),
+            delay_steps: vec![
+                DelayStep {
+                    at_secs: 12.0,
+                    mean_ms: 100.0,
+                },
+                DelayStep {
+                    at_secs: 15.0,
+                    mean_ms: 0.0,
+                },
+            ],
+            ..LossConfig::new(0.001)
+        }),
+        ..Default::default()
+    };
+    config.replica_parameters.dag.build = BuildRule::Reactive;
+    config.replica_parameters.dag.sync = pulled(None);
+    let result = SimulationRunner::new(config).run().unwrap();
+    assert_eq!(result.outcome, Outcome::Pass);
+    // About 200 rounds without impairments; every node must still commit through them.
+    for (node, storage) in result.storages.iter().enumerate() {
+        let commits = storage.iter_commits().count();
+        assert!(commits > 20, "node {node} committed {commits}");
+    }
+}
+
+#[test]
+fn the_adaptive_pull_does_not_flood_a_rejoining_node() {
+    // A node rejoins over 10 Mb/s links: the answers to its requests queue behind its
+    // history on the downlink, so a fixed timer asks again before they arrive. One outage
+    // swings either way, so the bytes are summed over five lengths of it.
+    let responses = |adaptive: Option<AdaptivePull>, down: f64| {
+        let link = UplinkConfig {
+            buffer_bytes: Some(1_000_000),
+            ..UplinkConfig::new(10.0)
+        };
+        let mut config = SimulationConfig {
+            duration_secs: 30,
+            uplink: Some(link.clone()),
+            downlink: Some(link),
+            crashes: vec![Crash {
+                node: 7,
+                at_secs: 2.0,
+                restart_after_secs: Some(down),
+            }],
+            ..Default::default()
+        };
+        config.replica_parameters.consensus = ConsensusProtocol::Mysticeti {
+            leader_count: NonZeroUsize::MIN,
+        };
+        config.replica_parameters.dag.build = BuildRule::Reactive;
+        config.replica_parameters.dag.sync = pulled(adaptive);
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+        result
+            .metrics
+            .iter()
+            .map(|metrics| metrics.message_bytes_sent(MessageKind::Response))
+            .sum::<u64>()
+    };
+    let downs = [13.0, 14.0, 15.0, 16.0, 17.0];
+    let fixed: u64 = downs.iter().map(|&down| responses(None, down)).sum();
+    let adaptive: u64 = downs
+        .iter()
+        .map(|&down| responses(Some(AdaptivePull::default()), down))
+        .sum();
+    assert!(
+        5 * adaptive < 4 * fixed,
+        "{adaptive} bytes of responses with the adaptive pull, {fixed} with the fixed timer"
+    );
+}
+
+#[test]
+fn the_sparse_kpartial_design_commits_under_both_rules() {
+    for protocol in both_rules() {
+        let mut config = SimulationConfig {
+            duration_secs: 10,
+            record_events: true,
+            ..Default::default()
+        };
+        config.replica_parameters.consensus = protocol.clone();
+        config.replica_parameters.dag.design = SPARSE;
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass, "{protocol:?}");
+        let commits = result.storages[0].iter_commits().count();
+        assert!(commits > 50, "{protocol:?}: {commits} commits");
+        // Most blocks reference their own and the leader's block alone.
+        let (sparse, all) = result
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Built { includes, .. } => Some(includes.len() == 2),
+                _ => None,
+            })
+            .fold((0, 0), |(s, a), sparse| (s + sparse as usize, a + 1));
+        assert!(
+            2 * sparse > all,
+            "{protocol:?}: {sparse} of {all} blocks sparse"
+        );
+    }
+}
+
+#[test]
+fn the_sparse_design_stays_live_under_loss() {
+    // A sparse block brings no quorum of the round below with it, so the threshold clock alone
+    // does not show that a non-leader may build sparse.
+    for seed in 1..=3 {
+        let mut config = SimulationConfig {
+            duration_secs: 30,
+            rng_seed: seed,
+            record_events: true,
+            loss: Some(LossConfig::new(0.001)),
+            ..Default::default()
+        };
+        config.replica_parameters.consensus = ConsensusProtocol::BlueBottlePartiallySynchronous {
+            leader_count: NonZeroUsize::MIN,
+        };
+        config.replica_parameters.dag.build = BuildRule::Reactive;
+        config.replica_parameters.dag.design = SPARSE;
+        config.replica_parameters.dag.sync = pulled(Some(AdaptivePull::default()));
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass);
+        let last = result
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Built { time_ns, .. } => Some(*time_ns),
+                _ => None,
+            })
+            .max()
+            .unwrap();
+        assert!(
+            last > 28_000_000_000,
+            "seed {seed}: the last block was built at {last} ns"
+        );
+    }
+}
+
+#[test]
+fn a_poorly_connected_node_has_blocks_excluded_and_proposes_their_transactions_again() {
+    // Node 4 loses 30% of the packets it sends: its blocks arrive late, after the leaders that
+    // would have output them.
+    let config = sparse_config(
+        "mysticeti",
+        "loss: {packet_loss: 0.0, nodes: [{node: 4, sender: 0.3}]}\n",
+    );
+    let result = SimulationRunner::new(config).run().unwrap();
+    assert_eq!(result.outcome, Outcome::Pass);
+    // Only the node whose blocks arrive late has blocks excluded.
+    let excluded: Vec<u64> = result
+        .metrics
+        .iter()
+        .map(|m| m.scalar_for_test("excluded_blocks_total"))
+        .collect();
+    assert!(excluded[4] > 0, "excluded {excluded:?}");
+    assert!(
+        excluded
+            .iter()
+            .enumerate()
+            .all(|(i, &e)| i == 4 || e <= excluded[4]),
+        "excluded {excluded:?}"
+    );
+    assert!(result.metrics[4].scalar_for_test("reproposed_transactions_total") > 0);
+}
+
+#[test]
+fn the_kpartial_designs_repeat_on_the_same_seed() {
+    // Under loss, with an equivocating leader and the adaptive pull: every choice among twins,
+    // and every order of arrivals fed to the pull's control, is fixed.
+    let config = || {
+        let mut config = sparse_config(
+            "mysticeti",
+            indoc! {"
+                duration_secs: 10
+                record_events: true
+                equivocating_leaders: [3]
+                loss: {packet_loss: 0.01}
+            "},
+        );
+        config.rng_seed = 3;
+        config.load_generator = Some(LoadGeneratorConfig::new_for_test());
+        config.uplink = None;
+        config.downlink = None;
+        config
+    };
+    let first = SimulationRunner::new(config()).run().unwrap();
+    let second = SimulationRunner::new(config()).run().unwrap();
+    assert_eq!(first.outcome, Outcome::Pass);
+    assert!(first.events == second.events, "two runs on one seed differ");
+}
+
+#[test]
+fn a_dag_with_f_consecutive_crashed_keeps_building() {
+    // At n = 50, f nodes with consecutive indices crash (f = 16 for Mysticeti, 9 for Blue Bottle),
+    // so round robin skips f leaders in a row, more than D = 6. For Blue Bottle the 41 live nodes
+    // are exactly a quorum; a block a crashed node built just before crashing is referenced by its
+    // author's next block alone, so the pull must find other holders, which answer from blocks held but not admitted.
+    for (protocol, f) in [
+        ("mysticeti", 16u64),
+        ("blue-bottle-partially-synchronous", 9),
+    ] {
+        let crashes: Vec<String> = (1..=f)
+            .map(|node| format!("{{node: {node}, at_secs: 1.0}}"))
+            .collect();
+        let config = sparse_config(
+            protocol,
+            &formatdoc! {"
+                committee_size: 50
+                duration_secs: 10
+                record_events: true
+                loss: {{packet_loss: 0.001}}
+                crashes: [{}]
+            ", crashes.join(", ")},
+        );
+        let result = SimulationRunner::new(config).run().unwrap();
+        // Pass: the committed prefixes agree.
+        assert_eq!(result.outcome, Outcome::Pass, "{protocol}");
+        // About 30 rounds in 10 s.
+        let highest = highest_round(&result);
+        assert!(
+            highest > 20,
+            "{protocol}: the nodes stopped at round {highest}"
+        );
+        // Every live node outputs a leader above the run of crashed leaders (rounds 1 to f).
+        for node in (0..50u64).filter(|node| !(1..=f).contains(node)) {
+            assert!(
+                result.events.iter().any(|event| matches!(event,
+                    Event::Output { node: n, leader, .. }
+                        if n.index() as u64 == node && leader.round > f + 2)),
+                "{protocol}: node {node} outputs no leader above round {}",
+                f + 2
+            );
+        }
+    }
+}
+
+#[test]
+fn a_lossy_receiver_completes_blocks_from_fragments_and_keeps_up() {
+    // Node 3 loses 20% of the packets it receives: a block of four packets or more reaches it
+    // whole less than half the time. It keeps the fragments that arrive and asks for the rest,
+    // so it admits blocks in about a round trip and builds most rounds.
+    let mut config = sparse_config(
+        "mysticeti",
+        indoc! {"
+            duration_secs: 10
+            record_events: true
+            loss: {packet_loss: 0.001, nodes: [{node: 3, receiver: 0.2}]}
+        "},
+    );
+    config.load_generator.as_mut().unwrap().load = 400;
+    let result = SimulationRunner::new(config).run().unwrap();
+    assert_eq!(result.outcome, Outcome::Pass);
+    let built = |node: u64| -> Vec<u64> {
+        result
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Built { node: n, block, .. } if n.index() as u64 == node => {
+                    Some(block.round)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let highest = built(0).into_iter().max().unwrap();
+    let lossy = built(3).len() as u64;
+    assert!(
+        2 * lossy > highest,
+        "node 3 built {lossy} blocks; the others reached round {highest}"
+    );
+}
+
+#[test]
+fn a_subscription_lost_to_a_lossy_receiver_is_renewed() {
+    // Node 3 loses half the packets it receives, the subscribes of its peers among them. It
+    // still sends them requests, so a link from it is never quiet; a peer renews its
+    // subscription when none of node 3's own blocks has arrived for a while, and then
+    // receives node 3's blocks as they are built.
+    let config = sparse_config(
+        "mysticeti",
+        indoc! {"
+            duration_secs: 10
+            record_events: true
+            loss: {packet_loss: 0.001, nodes: [{node: 3, receiver: 0.5}]}
+        "},
+    );
+    let result = SimulationRunner::new(config).run().unwrap();
+    assert_eq!(result.outcome, Outcome::Pass);
+    let mut built = HashMap::new();
+    let mut delays: HashMap<u64, Vec<u64>> = HashMap::new();
+    for event in &result.events {
+        match event {
+            Event::Built { block, time_ns, .. } if block.author == Authority::new(3) => {
+                built.insert(block.round, *time_ns);
+            }
+            Event::Admitted {
+                node,
+                block,
+                time_ns,
+            } if block.author == Authority::new(3) && *time_ns > 3_000_000_000 => {
+                if let Some(at) = built.get(&block.round) {
+                    delays
+                        .entry(node.index() as u64)
+                        .or_default()
+                        .push(time_ns - at);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(delays.len(), 9, "every other node admits node 3's blocks");
+    let mut medians: Vec<(u64, u64)> = delays
+        .into_iter()
+        .map(|(node, mut delay)| {
+            delay.sort();
+            (node, delay[delay.len() / 2] / 1_000_000)
+        })
+        .collect();
+    medians.sort();
+    for (node, median) in medians {
+        assert!(
+            median < 200,
+            "node {node} admits node 3's blocks {median} ms late"
+        );
+    }
+}
+
+#[test]
+fn every_design_with_window_bitmaps_passes_under_bursts() {
+    // Blocks carry the bitmap of their window (to depth 6), and a replica asks for the window's
+    // gaps by slot. Under bursts of loss, for both rules and every design, runs still agree.
+    for protocol in ["mysticeti", "blue-bottle-partially-synchronous"] {
+        for design in [
+            Design::Stock,
+            Design::Kpartial {
+                depth: 6,
+                sparse: false,
+                output: None,
+            },
+            Design::Kpartial {
+                depth: 6,
+                sparse: true,
+                output: None,
+            },
+        ] {
+            let mut config = sparse_config(
+                protocol,
+                indoc! {"
+                    duration_secs: 10
+                    record_events: true
+                    loss: {packet_loss: 0.001, bursts: {good_secs: 2.0, bad_secs: 0.5, bad_loss: 0.2}}
+                "},
+            );
+            config.replica_parameters.dag.design = design;
+            config
+                .replica_parameters
+                .dag
+                .sync
+                .pull
+                .as_mut()
+                .unwrap()
+                .bitmap = true;
+            let result = SimulationRunner::new(config).run().unwrap();
+            assert_eq!(result.outcome, Outcome::Pass, "{protocol}, {design:?}");
+            let highest = highest_round(&result);
+            assert!(highest > 20, "{protocol}, {design:?}: round {highest}");
+        }
+    }
+}
+
+#[test]
+fn coded_symbols_with_real_payloads_repair_lost_fragments() {
+    // At 2% loss, with coded symbols whose payloads are real XORs of fragments, replicas decode
+    // most of the fragments they lose and pull few; for both rules, sparse K-partial, runs agree.
+    for protocol in ["mysticeti", "blue-bottle-partially-synchronous"] {
+        let run = |coding: Option<Coding>| {
+            let mut config = sparse_config(
+                protocol,
+                indoc! {"
+                    duration_secs: 10
+                    loss: {packet_loss: 0.02}
+                "},
+            );
+            config.replica_parameters.dag.sync.coding = coding.clone();
+            let result = SimulationRunner::new(config).run().unwrap();
+            assert_eq!(result.outcome, Outcome::Pass, "{protocol}, {coding:?}");
+            let sum =
+                |f: &dyn Fn(&MetricsSnapshot) -> u64| result.metrics.iter().map(f).sum::<u64>();
+            (
+                sum(&|m| m.scalar_for_test("decoded_fragments_total")),
+                sum(&|m| m.message_bytes_sent(MessageKind::Request)),
+            )
+        };
+        let (decoded, coded_requests) = run(Some(Coding {
+            loss: 0.02,
+            virtual_payload: false,
+            ..Default::default()
+        }));
+        let (none, pull_requests) = run(None);
+        assert_eq!(none, 0);
+        assert!(decoded > 100, "{protocol}: {decoded} fragments decoded");
+        assert!(
+            2 * coded_requests < pull_requests,
+            "{protocol}: request bytes {coded_requests} with symbols, {pull_requests} without"
+        );
+    }
+}
+
+#[test]
+fn every_coding_trigger_decodes_and_passes() {
+    // Each trigger, at 2% loss on sparse K-partial Mysticeti: runs agree and symbols repair.
+    for trigger in [
+        CodingTrigger::Held,
+        CodingTrigger::HeldBelow,
+        CodingTrigger::Build,
+        CodingTrigger::Hybrid,
+    ] {
+        let mut config = sparse_config(
+            "mysticeti",
+            indoc! {"
+                duration_secs: 10
+                loss: {packet_loss: 0.02}
+            "},
+        );
+        let sync = &mut config.replica_parameters.dag.sync;
+        sync.pull.as_mut().unwrap().bitmap = true;
+        sync.coding = Some(Coding {
+            loss: 0.02,
+            trigger,
+            virtual_payload: true,
+            ..Default::default()
+        });
+        let result = SimulationRunner::new(config).run().unwrap();
+        assert_eq!(result.outcome, Outcome::Pass, "{trigger:?}");
+        let decoded: u64 = result
+            .metrics
+            .iter()
+            .map(|m| m.scalar_for_test("decoded_fragments_total"))
+            .sum();
+        assert!(decoded > 100, "{trigger:?}: {decoded} fragments decoded");
+    }
 }

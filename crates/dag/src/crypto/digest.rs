@@ -40,11 +40,16 @@ const GOLDEN_RATIO_MIXER: u64 = 0x9E37_79B9_7F4A_7C15;
 pub struct BlockDigest([u8; BLOCK_DIGEST_SIZE]);
 
 impl BlockDigest {
+    /// The least digest, a bound for ranges over digests.
+    pub const MIN: Self = Self([0; BLOCK_DIGEST_SIZE]);
+
     /// Hashes all the provided fields.
     pub(super) fn new(
         authority: Authority,
         round: RoundNumber,
         includes: &[BlockReference],
+        claims: &[BlockReference],
+        window: &[u8],
         transactions: &[Transaction],
         timestamp_ns: u64,
     ) -> Self {
@@ -53,6 +58,16 @@ impl BlockDigest {
         round.crypto_hash(&mut hasher);
         for include in includes {
             include.crypto_hash(&mut hasher);
+        }
+        // Claims and a window bitmap are hashed only when the block has one, so that a block
+        // without them has the stock digest; their counts separate them from the references.
+        if !claims.is_empty() || !window.is_empty() {
+            (claims.len() as u64).crypto_hash(&mut hasher);
+            for claim in claims {
+                claim.crypto_hash(&mut hasher);
+            }
+            (window.len() as u64).crypto_hash(&mut hasher);
+            hasher.update(window);
         }
         for tx in transactions {
             // Cast to u64 so the length prefix is platform-independent.

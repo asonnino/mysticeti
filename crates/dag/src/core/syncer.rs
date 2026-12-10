@@ -106,7 +106,9 @@ impl<C: Ctx, D: DagConsensus> Syncer<C, D> {
         }
     }
 
-    fn try_new_block(&mut self) -> Vec<CommittedSubDag> {
+    /// Propose a new block if the core is ready for one, as when blocks arrive; the sub-dags newly
+    /// committed.
+    pub fn try_new_block(&mut self) -> Vec<CommittedSubDag> {
         if self.try_propose() {
             self.commit()
         } else {
@@ -117,7 +119,9 @@ impl<C: Ctx, D: DagConsensus> Syncer<C, D> {
     /// Propose a new block if the core is ready for one; true when a block was proposed.
     fn try_propose(&mut self) -> bool {
         let _timer = self.metrics.utilization_timer("Syncer::try_new_block");
-        let ready = self.force_new_block || self.core.ready_new_block(&self.connected_authorities);
+        let ready = self.force_new_block
+            || (self.core.ready_new_block(&self.connected_authorities)
+                && self.core.pace_wait().is_zero());
         if !ready || self.core.try_new_block().is_none() {
             return false;
         }
@@ -153,6 +157,10 @@ impl<C: Ctx, D: DagConsensus> Syncer<C, D> {
 
     pub fn core(&self) -> &Core<C, D> {
         &self.core
+    }
+
+    pub fn core_mut(&mut self) -> &mut Core<C, D> {
+        &mut self.core
     }
 
     /// Consume the syncer and yield the owned [`Storage`] — see [`Core::into_storage`].

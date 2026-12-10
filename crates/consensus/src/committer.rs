@@ -75,6 +75,17 @@ impl Committer {
         }
     }
 
+    /// Decide by the K-partial rule (`crate::sparse`) with windows to depth `depth`.
+    pub fn with_kpartial(mut self, depth: u64) -> Self {
+        for committer in &mut self.base_committers {
+            let validity = committer
+                .committee
+                .validity_threshold(self.quorum_threshold);
+            committer.set_kpartial(depth, validity);
+        }
+        self
+    }
+
     /// Try to commit part of the dag. This function is idempotent and returns a list of
     /// ordered decided leaders. `last_decided` is the slot of the most recently consumed
     /// decision; pass `None` on a fresh start to yield every decided leader from round 0
@@ -86,6 +97,11 @@ impl Committer {
     ) -> impl Iterator<Item = LeaderStatus> + '_ {
         let highest_known_round = self.block_reader.highest_round();
         let last_decided_round = last_decided.map(|(round, _)| round).unwrap_or(0);
+
+        // Slots below the last decided one are not queried again.
+        for committer in &self.base_committers {
+            committer.prune_below(last_decided_round);
+        }
 
         // Try to decide as many leaders as possible, starting with the highest round.
         self.leaders.clear();
@@ -261,7 +277,7 @@ mod tests {
             anchor_link_size: 1,
             wave_length: 3,
             merged_certificates: false,
-            leader_count: NonZeroUsize::new(1).unwrap(),
+            leader_count: NonZeroUsize::MIN,
             pipeline: false,
             leader_wait: true,
             require_crypto: false,

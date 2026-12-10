@@ -174,8 +174,10 @@ impl BlockReader {
         self.inner.read().highest_round
     }
 
+    /// Unload the blocks at or below `threshold_round`, to be read again from the WAL; a store
+    /// whose WAL keeps nothing keeps every block in memory.
     pub fn cleanup(&self, threshold_round: RoundNumber) {
-        if threshold_round == 0 {
+        if threshold_round == 0 || !self.wal_reader.keeps() {
             return;
         }
         let _timer = self.metrics.block_store_cleanup_utilization_timer();

@@ -15,10 +15,16 @@ pub const BLOCK_LATENCY_S: &str = "block_latency_s";
 pub const BLOCK_LATENCY_SQUARED_S: &str = "block_latency_squared_s";
 pub const COMMITTED_LEADERS_TOTAL: &str = "committed_leaders_total";
 pub const LEADER_TIMEOUT_TOTAL: &str = "leader_timeout_total";
+pub const EXCLUDED_BLOCKS_TOTAL: &str = "excluded_blocks_total";
+pub const DECODED_FRAGMENTS_TOTAL: &str = "decoded_fragments_total";
+pub const UDP_PACKETS_TOTAL: &str = "udp_packets_total";
+pub const REPROPOSED_TRANSACTIONS_TOTAL: &str = "reproposed_transactions_total";
 pub const SUBMITTED_TRANSACTIONS: &str = "submitted_transactions";
 pub const MISSING_BLOCKS: &str = "missing_blocks";
 pub const BLOCK_SYNC_REQUESTS_SENT: &str = "block_sync_requests_sent";
 pub const BLOCK_SYNC_REQUESTS_RECEIVED: &str = "block_sync_requests_received";
+pub const MESSAGES_SENT_TOTAL: &str = "messages_sent_total";
+pub const MESSAGE_BYTES_SENT_TOTAL: &str = "message_bytes_sent_total";
 pub const BLOCK_STORE_LOADED_BLOCKS: &str = "block_store_loaded_blocks";
 pub const BLOCK_STORE_UNLOADED_BLOCKS: &str = "block_store_unloaded_blocks";
 pub const BLOCK_STORE_ENTRIES: &str = "block_store_entries";
@@ -70,6 +76,55 @@ impl SyncRequestFulfilled {
 impl From<bool> for SyncRequestFulfilled {
     fn from(found: bool) -> Self {
         if found { Self::Found } else { Self::Missing }
+    }
+}
+
+/// Why a message was sent, recorded in the `kind` label of `messages_sent_total` and
+/// `message_bytes_sent_total`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MessageKind {
+    /// A subscription to a peer's own blocks.
+    Subscribe,
+    /// One of the sender's own blocks, streamed to a subscriber.
+    Push,
+    /// A block of another author, streamed to a peer that lacks it.
+    Relay,
+    /// A request for blocks.
+    Request,
+    /// A request for the votes for claimed blocks (K-partial sparse design).
+    RequestVotes,
+    /// A requested block.
+    Response,
+    /// The requested blocks the sender does not hold.
+    NotFound,
+    /// Coded symbols.
+    Symbol,
+}
+
+impl MessageKind {
+    pub const ALL: [Self; 8] = [
+        Self::Subscribe,
+        Self::Push,
+        Self::Relay,
+        Self::Request,
+        Self::RequestVotes,
+        Self::Response,
+        Self::NotFound,
+        Self::Symbol,
+    ];
+
+    /// Canonical string used in the Prometheus `kind` label.
+    pub fn as_label(&self) -> &'static str {
+        match self {
+            Self::Subscribe => "subscribe",
+            Self::Push => "push",
+            Self::Relay => "relay",
+            Self::Request => "request",
+            Self::RequestVotes => "request-votes",
+            Self::Response => "response",
+            Self::NotFound => "not-found",
+            Self::Symbol => "symbol",
+        }
     }
 }
 

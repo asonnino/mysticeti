@@ -3,7 +3,7 @@
 
 use std::{
     cmp::max,
-    collections::{BTreeMap, HashMap, btree_map::Entry},
+    collections::{BTreeMap, btree_map::Entry},
     io::IoSlice,
 };
 
@@ -23,7 +23,7 @@ pub use super::reader::BlockReader;
 
 #[derive(Default)]
 pub(super) struct BlockStore {
-    pub(super) index: BTreeMap<RoundNumber, HashMap<(Authority, BlockDigest), IndexEntry>>,
+    pub(super) index: BTreeMap<RoundNumber, BTreeMap<(Authority, BlockDigest), IndexEntry>>,
     pub(super) own_blocks: BTreeMap<RoundNumber, BlockDigest>,
     pub(super) highest_round: RoundNumber,
     pub(super) authority: Authority,
@@ -53,9 +53,7 @@ impl BlockStore {
         let Some(blocks) = self.index.get(&round) else {
             return false;
         };
-        blocks
-            .keys()
-            .any(|(block_authority, _)| *block_authority == authority)
+        Self::authored(blocks, authority).next().is_some()
     }
 
     pub(super) fn all_blocks_exists_at_authority_round(
@@ -66,11 +64,17 @@ impl BlockStore {
         let Some(blocks) = self.index.get(&round) else {
             return false;
         };
-        authorities.all(|authority| {
-            blocks
-                .keys()
-                .any(|(block_authority, _)| *block_authority == authority)
-        })
+        authorities.all(|authority| Self::authored(blocks, authority).next().is_some())
+    }
+
+    /// The blocks of `authority` among `blocks`, by digest.
+    fn authored(
+        blocks: &BTreeMap<(Authority, BlockDigest), IndexEntry>,
+        authority: Authority,
+    ) -> impl Iterator<Item = (&(Authority, BlockDigest), &IndexEntry)> {
+        blocks
+            .range((authority, BlockDigest::MIN)..)
+            .take_while(move |((a, _), _)| *a == authority)
     }
 
     pub(super) fn get_blocks_at_authority_round(
@@ -81,15 +85,8 @@ impl BlockStore {
         let Some(blocks) = self.index.get(&round) else {
             return vec![];
         };
-        blocks
-            .iter()
-            .filter_map(|((a, _), entry)| {
-                if *a == authority {
-                    Some(entry.clone())
-                } else {
-                    None
-                }
-            })
+        Self::authored(blocks, authority)
+            .map(|(_, entry)| entry.clone())
             .collect()
     }
 
@@ -97,6 +94,7 @@ impl BlockStore {
         let Some(blocks) = self.index.get(&round) else {
             return vec![];
         };
+        // In the map's order (author, then digest), the same in every process.
         blocks.values().cloned().collect()
     }
 
@@ -246,7 +244,7 @@ impl BlockStore {
 
     #[cfg(test)]
     pub(super) fn len_expensive(&self) -> usize {
-        self.index.values().map(HashMap::len).sum()
+        self.index.values().map(BTreeMap::len).sum()
     }
 }
 

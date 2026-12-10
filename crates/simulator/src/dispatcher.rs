@@ -9,7 +9,7 @@ use dag::{
     authority::Authority,
     block::{Block, BlockReference, RoundNumber},
     consensus::{CommittedSubDag, DagConsensus},
-    core::{core_thread::CoreDispatch, syncer::Syncer},
+    core::{PullState, core_thread::CoreDispatch, syncer::Syncer},
     data::Data,
 };
 
@@ -59,8 +59,14 @@ impl<D: DagConsensus> CoreDispatch<SimulatorContext, D> for InlineDispatcher<D> 
         self.forward_commits(committed).await;
     }
 
+    async fn try_new_block(&self) {
+        let mut syncer = self.syncer.lock().await;
+        let committed = syncer.try_new_block();
+        self.forward_commits(committed).await;
+    }
+
     async fn cleanup(&self) {
-        self.syncer.lock().await.core().cleanup();
+        self.syncer.lock().await.core_mut().cleanup();
     }
 
     async fn get_missing_blocks(&self) -> Vec<HashSet<BlockReference>> {
@@ -71,6 +77,19 @@ impl<D: DagConsensus> CoreDispatch<SimulatorContext, D> for InlineDispatcher<D> 
             .block_manager()
             .missing_blocks()
             .to_vec()
+    }
+
+    async fn pull_state(&self) -> PullState {
+        self.syncer.lock().await.core().pull_state()
+    }
+
+    async fn held_blocks(&self, references: Vec<BlockReference>) -> Vec<Data<Block>> {
+        self.syncer
+            .lock()
+            .await
+            .core()
+            .block_manager()
+            .held_blocks(&references)
     }
 
     async fn authority_connection(&self, authority: Authority, connected: bool) {

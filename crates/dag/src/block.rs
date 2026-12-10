@@ -32,15 +32,82 @@ use ::serde::{Deserialize, Serialize};
 use eyre::{bail, ensure};
 
 use self::{
-    data::Data,
+    data::{Data, Encode},
     transaction::{Transaction, TransactionLocator},
 };
 use crate::crypto::{BlockDigest, CryptoEngine, CryptoVerifier, SignatureBytes};
 use crate::{
     authority::Authority,
-    committee::{Committee, Stake},
+    committee::{Committee, Stake, StakeAggregator},
+    config::Design,
     core::threshold_clock::threshold_clock_valid_non_genesis,
 };
+
+/// The shape of a block under the K-partial designs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// References a quorum one round below.
+    Dense,
+    /// References its author's block one round below and, besides it, only leader blocks there.
+    Sparse,
+}
+
+impl Shape {
+    /// The shape of a block of `round` by `author` with these references and claims, or why it
+    /// has none (dense or sparse references one round below, claims below, one per slot).
+    pub fn of(
+        author: Authority,
+        round: RoundNumber,
+        includes: &[BlockReference],
+        claims: &[BlockReference],
+        committee: &Committee,
+        quorum_threshold: Stake,
+    ) -> eyre::Result<Shape> {
+        let Some((own, others)) = includes.split_first() else {
+            bail!("A block references nothing");
+        };
+        ensure!(
+            own.authority == author,
+            "The first reference {own:?} is not the author's own block"
+        );
+        let mut authors = std::collections::HashSet::new();
+        let mut below = StakeAggregator::new(quorum_threshold);
+        let mut quorum = own.round + 1 == round && below.add(author, committee);
+        for include in others {
+            ensure!(
+                include.authority != author,
+                "A second reference {include:?} to the author's own blocks"
+            );
+            ensure!(
+                include.round + 1 == round,
+                "Reference {include:?} is not one round below {round}"
+            );
+            ensure!(
+                authors.insert(include.authority),
+                "Two references to blocks of {}",
+                include.authority
+            );
+            quorum |= below.add(include.authority, committee);
+        }
+        let mut slots = std::collections::HashSet::new();
+        for claim in claims {
+            ensure!(claim.round < round, "Claim {claim:?} is not below {round}");
+            ensure!(
+                slots.insert((claim.authority, claim.round)),
+                "Two claims for the slot of {claim:?}"
+            );
+        }
+        if quorum {
+            Ok(Shape::Dense)
+        } else {
+            ensure!(
+                own.round + 1 == round && !others.is_empty(),
+                "Neither a quorum one round below nor the author's own block and another"
+            );
+            Ok(Shape::Sparse)
+        }
+    }
+}
 
 /// Round number within the DAG (0 = genesis).
 pub type RoundNumber = u64;
@@ -51,9 +118,9 @@ pub const GENESIS_ROUND: RoundNumber = 0;
 /// A block in the DAG. Contains references to prior-round blocks, a batch of transactions, and a
 /// signature from the proposing authority.
 ///
-/// **Invariant:** adding or removing fields requires updating [`CryptoEngine::sign`] and
-/// [`Block::verify`].
-#[derive(Clone, Serialize, Deserialize)]
+/// **Invariant:** adding or removing fields requires updating [`CryptoEngine::sign`],
+/// [`Block::verify`] and the encoding ([`Encode`]).
+#[derive(Clone)]
 pub struct Block {
     /// The `(authority, round, digest)` triple that uniquely identifies this block. The digest
     /// covers all other fields including the signature (see [`BlockDigest::with_signature`]).
@@ -62,6 +129,14 @@ pub struct Block {
     /// References to blocks from earlier rounds. Order matters: when two blocks from the same
     /// `(authority, round)` are included, the first reference is the one this block votes for.
     includes: Vec<BlockReference>,
+
+    /// The leader blocks this block claims are certified (K-partial sparse design): each has
+    /// votes from a quorum one round above it. Empty under the stock design.
+    claims: Vec<BlockReference>,
+
+    /// The encoded bitmap of the block's window ([`crate::window`]), a hint for pulls; empty
+    /// when blocks carry none.
+    window: Vec<u8>,
 
     /// Transactions batched into this block.
     transactions: Vec<Transaction>,
@@ -72,6 +147,115 @@ pub struct Block {
 
     /// Signature over the block content by the proposing authority.
     signature: SignatureBytes,
+}
+
+/// The fields every block has, in their encoded order.
+#[derive(Serialize)]
+struct Fields<'a> {
+    reference: &'a BlockReference,
+    includes: &'a [BlockReference],
+    transactions: &'a [Transaction],
+    timestamp_ns: u64,
+    signature: &'a SignatureBytes,
+}
+
+/// [`Fields`], decoded.
+#[derive(Deserialize)]
+struct OwnedFields {
+    reference: BlockReference,
+    includes: Vec<BlockReference>,
+    transactions: Vec<Transaction>,
+    timestamp_ns: u64,
+    signature: SignatureBytes,
+}
+
+/// The claims and the window bitmap, encoded after [`Fields`] only when one is not empty.
+#[derive(Serialize, Deserialize)]
+struct Extension {
+    claims: Vec<BlockReference>,
+    window: Vec<u8>,
+}
+
+/// The bincode options of `bincode::serialize`, with trailing bytes allowed or not.
+fn options() -> impl bincode::Options {
+    use bincode::Options;
+    bincode::DefaultOptions::new().with_fixint_encoding()
+}
+
+impl Block {
+    /// The length of the block encoded at the start of `bytes`, which are zero after it (a block
+    /// decoded from coded symbols, padded to a whole number of fragments).
+    pub fn padded_len(bytes: &[u8]) -> bincode::Result<usize> {
+        use bincode::Options;
+        let padding = |rest: &[u8]| rest.iter().all(|b| *b == 0);
+        let mut rest = bytes;
+        let _: OwnedFields = options()
+            .allow_trailing_bytes()
+            .deserialize_from(&mut rest)?;
+        if !padding(rest) {
+            let extension: Extension = options()
+                .allow_trailing_bytes()
+                .deserialize_from(&mut rest)?;
+            if (extension.claims.is_empty() && extension.window.is_empty()) || !padding(rest) {
+                return Err(Box::new(bincode::ErrorKind::Custom(
+                    "not a zero-padded block".into(),
+                )));
+            }
+        }
+        Ok(bytes.len() - rest.len())
+    }
+}
+
+/// A block whose claims and window are both empty encodes exactly as a block without them, so
+/// the stock design keeps its block format; any other block appends an [`Extension`].
+impl Encode for Block {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = bincode::serialize(&Fields {
+            reference: &self.reference,
+            includes: &self.includes,
+            transactions: &self.transactions,
+            timestamp_ns: self.timestamp_ns,
+            signature: &self.signature,
+        })
+        .expect("Serialization should not fail");
+        if self.has_extension() {
+            bincode::serialize_into(&mut bytes, &(&self.claims, &self.window))
+                .expect("Serialization should not fail");
+        }
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> bincode::Result<Self> {
+        use bincode::Options;
+        let mut rest = bytes;
+        let fields: OwnedFields = options()
+            .allow_trailing_bytes()
+            .deserialize_from(&mut rest)?;
+        let Extension { claims, window } = if rest.is_empty() {
+            Extension {
+                claims: vec![],
+                window: vec![],
+            }
+        } else {
+            let extension: Extension = options().reject_trailing_bytes().deserialize(rest)?;
+            if extension.claims.is_empty() && extension.window.is_empty() {
+                // One encoding per block: an empty extension is not written.
+                return Err(Box::new(bincode::ErrorKind::Custom(
+                    "empty block extension".into(),
+                )));
+            }
+            extension
+        };
+        Ok(Self {
+            reference: fields.reference,
+            includes: fields.includes,
+            claims,
+            window,
+            transactions: fields.transactions,
+            timestamp_ns: fields.timestamp_ns,
+            signature: fields.signature,
+        })
+    }
 }
 
 impl Block {
@@ -85,6 +269,8 @@ impl Block {
                 digest: BlockDigest::synthetic(GENESIS_ROUND, authority),
             },
             includes: vec![],
+            claims: vec![],
+            window: vec![],
             transactions: vec![],
             timestamp_ns: 0,
             signature: SignatureBytes::dummy(),
@@ -92,16 +278,26 @@ impl Block {
     }
 
     /// Create a new block, signing it with the provided crypto engine.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         authority: Authority,
         round: RoundNumber,
         includes: Vec<BlockReference>,
+        claims: Vec<BlockReference>,
+        window: Vec<u8>,
         transactions: Vec<Transaction>,
         timestamp_ns: u64,
         crypto: &CryptoEngine,
     ) -> Self {
-        let (signature, digest) =
-            crypto.sign(authority, round, &includes, &transactions, timestamp_ns);
+        let (signature, digest) = crypto.sign(
+            authority,
+            round,
+            &includes,
+            &claims,
+            &window,
+            &transactions,
+            timestamp_ns,
+        );
         let reference = BlockReference {
             authority,
             round,
@@ -110,6 +306,8 @@ impl Block {
         Self {
             reference,
             includes,
+            claims,
+            window,
             transactions,
             timestamp_ns,
             signature,
@@ -131,10 +329,26 @@ impl Block {
                 digest: BlockDigest::synthetic(round, authority),
             },
             includes,
+            claims: vec![],
+            window: vec![],
             transactions: vec![],
             timestamp_ns: 0,
             signature: SignatureBytes::dummy(),
         }
+    }
+
+    /// Set the encoded window bitmap of a test block.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_window(mut self, window: Vec<u8>) -> Self {
+        self.window = window;
+        self
+    }
+
+    /// Set the claims of a test block.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_claims(mut self, claims: Vec<BlockReference>) -> Self {
+        self.claims = claims;
+        self
     }
 
     /// Override the digest of a test block. The synthetic digest of
@@ -153,6 +367,7 @@ impl Block {
         committee: &Committee,
         quorum_threshold: Stake,
         crypto: &CryptoVerifier,
+        design: Design,
     ) -> eyre::Result<()> {
         let round = self.round();
 
@@ -185,11 +400,28 @@ impl Block {
             );
         }
 
-        // 5. Verify the threshold clock: the block must include a quorum from the previous round.
-        ensure!(
-            threshold_clock_valid_non_genesis(self, committee, quorum_threshold),
-            "Threshold clock is not valid"
-        );
+        // 5. Verify the shape: under the stock design, the threshold clock (a quorum from the
+        // previous round); under the K-partial designs, `SValid` as far as it does not depend on
+        // the leader schedule (which `Core` checks).
+        match design {
+            Design::Stock => {
+                ensure!(self.claims.is_empty(), "Claims under the stock design");
+                ensure!(
+                    threshold_clock_valid_non_genesis(self, committee, quorum_threshold),
+                    "Threshold clock is not valid"
+                );
+            }
+            Design::Kpartial { .. } => {
+                Shape::of(
+                    self.author(),
+                    round,
+                    &self.includes,
+                    &self.claims,
+                    committee,
+                    quorum_threshold,
+                )?;
+            }
+        }
 
         Ok(())
     }
@@ -202,6 +434,30 @@ impl Block {
     /// Blocks from earlier rounds that this block references.
     pub fn includes(&self) -> &Vec<BlockReference> {
         &self.includes
+    }
+
+    /// Whether the block carries claims or a window bitmap, which the stock block format lacks.
+    pub fn has_extension(&self) -> bool {
+        !self.claims.is_empty() || !self.window.is_empty()
+    }
+
+    /// The leader blocks this block claims are certified.
+    pub fn claims(&self) -> &[BlockReference] {
+        &self.claims
+    }
+
+    /// The encoded window bitmap; empty when the block carries none.
+    pub fn window_bytes(&self) -> &[u8] {
+        &self.window
+    }
+
+    /// The window bitmap, for a committee of `n`; `None` when the block carries none or its
+    /// encoding is malformed.
+    pub fn window(&self, n: usize) -> Option<crate::window::Window> {
+        if self.window.is_empty() {
+            return None;
+        }
+        crate::window::Window::decode(self.round(), n, &self.includes, &self.window)
     }
 
     /// The transactions batched into this block.
@@ -326,13 +582,208 @@ pub(crate) mod test {
         digest[BLOCK_DIGEST_SIZE - 1] = 1;
         let twin = Block::new_for_test(Authority::new(0), 1, includes)
             .with_digest(BlockDigest::from(digest));
-        twin.verify(&committee, 3, &CryptoEngine::simulated().verifier())
-            .expect("the simulated verifier trusts the claimed digest");
+        twin.verify(
+            &committee,
+            3,
+            &CryptoEngine::simulated().verifier(),
+            Design::Stock,
+        )
+        .expect("the simulated verifier trusts the claimed digest");
         assert!(
-            twin.verify(&committee, 3, &CryptoEngine::disabled().verifier())
-                .is_err(),
+            twin.verify(
+                &committee,
+                3,
+                &CryptoEngine::disabled().verifier(),
+                Design::Stock
+            )
+            .is_err(),
             "the disabled verifier pins blocks to the synthetic digest"
         );
+    }
+
+    const KPARTIAL: Design = Design::Kpartial {
+        depth: 6,
+        sparse: true,
+        output: None,
+    };
+
+    #[test]
+    fn the_digest_and_the_signature_cover_the_claims() {
+        let committee = Committee::new_test(vec![1; 4]);
+        let crypto = CryptoEngine::enabled(crate::crypto::Signer::dummy());
+        let includes: Vec<_> = (0..3).map(|a| BlockReference::new_test(a, 0)).collect();
+        let claims = vec![BlockReference::new_test(1, 0)];
+        let block = |includes, claims, window| {
+            Block::new(
+                Authority::new(0),
+                1,
+                includes,
+                claims,
+                window,
+                vec![],
+                0,
+                &crypto,
+            )
+        };
+        let claiming = block(includes.clone(), claims.clone(), vec![]);
+        claiming
+            .verify(&committee, 3, &crypto.verifier(), KPARTIAL)
+            .expect("a signed block with claims verifies");
+        assert_eq!(claiming.claims(), claims.as_slice());
+        // The same block without its claims is another block.
+        assert_ne!(
+            block(includes.clone(), vec![], vec![]).digest(),
+            claiming.digest()
+        );
+        // Claims moved into the references are not the same block either.
+        let moved = block([includes.clone(), claims.clone()].concat(), vec![], vec![]);
+        assert_ne!(moved.digest(), claiming.digest());
+        // A window bitmap is part of the block too.
+        let with_window = block(includes.clone(), claims.clone(), vec![1, 1, 0]);
+        assert_ne!(with_window.digest(), claiming.digest());
+        with_window
+            .verify(&committee, 3, &crypto.verifier(), KPARTIAL)
+            .expect("a signed block with a window verifies");
+        // Claims changed after signing fail verification.
+        let tampered = claiming.clone().with_claims(vec![]);
+        assert!(
+            tampered
+                .verify(&committee, 3, &crypto.verifier(), KPARTIAL)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_block_without_claims_or_window_keeps_the_stock_format() {
+        use bincode::Options;
+        let crypto = CryptoEngine::enabled(crate::crypto::Signer::dummy());
+        let includes: Vec<_> = (0..3).map(|a| BlockReference::new_test(a, 0)).collect();
+        let transactions = vec![Transaction::new(vec![7u8; 9].into())];
+        let block = |claims, window| {
+            Block::new(
+                Authority::new(0),
+                1,
+                includes.clone(),
+                claims,
+                window,
+                transactions.clone(),
+                5,
+                &crypto,
+            )
+        };
+        // The stock block is its fields and nothing after them.
+        let stock = Data::new(block(vec![], vec![]));
+        let fields: OwnedFields = options()
+            .reject_trailing_bytes()
+            .deserialize(stock.serialized_bytes())
+            .expect("the stock encoding is the fields alone");
+        assert_eq!(fields.reference, *stock.reference());
+        // Claims or a window alone each add the extension, and both decode back.
+        for (claims, window) in [
+            (vec![BlockReference::new_test(1, 0)], vec![]),
+            (vec![], vec![1, 1, 0]),
+        ] {
+            let extended = Data::new(block(claims.clone(), window.clone()));
+            assert!(extended.serialized_bytes().len() > stock.serialized_bytes().len());
+            let decoded = Data::<Block>::from_bytes(extended.serialized_bytes().clone())
+                .expect("an extended block decodes");
+            assert_eq!(decoded.claims(), claims.as_slice());
+            assert_eq!(decoded.window_bytes(), window.as_slice());
+            assert_eq!(decoded.reference(), extended.reference());
+            // Zero padding after it is cut off.
+            let mut padded = extended.serialized_bytes().to_vec();
+            padded.extend([0; 40]);
+            assert_eq!(
+                Block::padded_len(&padded).unwrap(),
+                extended.serialized_bytes().len()
+            );
+        }
+        // An empty extension, or bytes after the extension, are not a block.
+        let mut empty = stock.serialized_bytes().to_vec();
+        bincode::serialize_into(
+            &mut empty,
+            &(Vec::<BlockReference>::new(), Vec::<u8>::new()),
+        )
+        .unwrap();
+        assert!(Block::decode(&empty).is_err());
+        let mut trailing = Data::new(block(vec![], vec![1]))
+            .serialized_bytes()
+            .to_vec();
+        trailing.push(0);
+        assert!(Block::decode(&trailing).is_err());
+    }
+
+    #[test]
+    fn kpartial_shapes() {
+        // Four authorities of stake 1: a quorum is 3. Blocks of author 0 at round 5.
+        let committee = Committee::new_test(vec![1; 4]);
+        let r = BlockReference::new_test;
+        let shape = |includes: Vec<BlockReference>| {
+            Shape::of(Authority::new(0), 5, &includes, &[], &committee, 3)
+        };
+        // Its own block and two others one round below: a quorum, dense.
+        assert_eq!(
+            shape(vec![r(0, 4), r(1, 4), r(2, 4)]).unwrap(),
+            Shape::Dense
+        );
+        // Its own block and one other: sparse (whether the other leads is Core's check).
+        assert_eq!(shape(vec![r(0, 4), r(1, 4)]).unwrap(), Shape::Sparse);
+        // After a gap in its own chain, only dense.
+        assert_eq!(
+            shape(vec![r(0, 2), r(1, 4), r(2, 4), r(3, 4)]).unwrap(),
+            Shape::Dense
+        );
+        assert!(shape(vec![r(0, 2), r(1, 4)]).is_err());
+        // Its own block alone, or not first.
+        assert!(shape(vec![r(0, 4)]).is_err());
+        assert!(shape(vec![r(1, 4), r(0, 4), r(2, 4)]).is_err());
+        // Byzantine shapes: a reference two rounds down; two references to one author; a
+        // second reference to its own blocks.
+        assert!(shape(vec![r(0, 4), r(1, 4), r(2, 3)]).is_err());
+        let twin = BlockReference::new_test(1, 4);
+        let mut other = twin;
+        other.digest = BlockDigest::from([7; BLOCK_DIGEST_SIZE]);
+        assert!(shape(vec![r(0, 4), twin, other]).is_err());
+        assert!(shape(vec![r(0, 4), r(1, 4), r(0, 3)]).is_err());
+        // Claims lie below, one per slot.
+        let claiming = |claims: Vec<BlockReference>| {
+            Shape::of(
+                Authority::new(0),
+                5,
+                &[r(0, 4), r(1, 4), r(2, 4)],
+                &claims,
+                &committee,
+                3,
+            )
+        };
+        assert!(claiming(vec![r(1, 3)]).is_ok());
+        assert!(claiming(vec![r(1, 5)]).is_err());
+        assert!(claiming(vec![r(1, 3), r(1, 3)]).is_err());
+    }
+
+    #[test]
+    fn the_stock_design_rejects_claims_and_the_kpartial_design_a_missing_quorum() {
+        let committee = Committee::new_test(vec![1; 4]);
+        let r = BlockReference::new_test;
+        let verifier = CryptoEngine::disabled().verifier();
+        let dense = Block::new_for_test(Authority::new(0), 1, vec![r(0, 0), r(1, 0), r(2, 0)]);
+        dense
+            .verify(&committee, 3, &verifier, Design::Stock)
+            .unwrap();
+        dense.verify(&committee, 3, &verifier, KPARTIAL).unwrap();
+        let claiming = dense.clone().with_claims(vec![r(1, 0)]);
+        assert!(
+            claiming
+                .verify(&committee, 3, &verifier, Design::Stock)
+                .is_err()
+        );
+        let sparse = Block::new_for_test(Authority::new(0), 1, vec![r(0, 0), r(1, 0)]);
+        assert!(
+            sparse
+                .verify(&committee, 3, &verifier, Design::Stock)
+                .is_err()
+        );
+        sparse.verify(&committee, 3, &verifier, KPARTIAL).unwrap();
     }
 
     /// Test utility for building DAGs from a compact string notation.

@@ -12,10 +12,13 @@ pub mod config;
 pub mod consensus;
 pub mod context;
 pub mod core;
+pub mod events;
+pub mod kpartial;
 pub mod metrics;
 pub(crate) use storage::state;
 pub mod storage;
 pub mod sync;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_util;
+pub mod window;
 pub(crate) use storage::wal;

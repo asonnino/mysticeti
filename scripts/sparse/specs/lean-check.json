@@ -1,0 +1,452 @@
+{
+ "base": {},
+ "cases": [
+  {
+   "name": "mysticeti-n4-reliable",
+   "set": {
+    "committee_size": 4,
+    "duration_secs": 10,
+    "replica_parameters": {
+     "consensus": {
+      "protocol": "mysticeti",
+      "leader_count": 1
+     },
+     "dag": {
+      "build": "reactive",
+      "design": {
+       "kpartial": {
+        "depth": 6,
+        "sparse": true
+       }
+      },
+      "sync": {
+       "stream_backlog": true,
+       "resubscribe_ms": 1000,
+       "pull": {
+        "timer_ms": 100,
+        "adaptive": {}
+       }
+      }
+     }
+    },
+    "load_generator": {
+     "load": 20,
+     "transaction_size": 64,
+     "initial_delay": "0s"
+    }
+   }
+  },
+  {
+   "name": "mysticeti-n4-loss-1pct",
+   "set": {
+    "committee_size": 4,
+    "duration_secs": 10,
+    "replica_parameters": {
+     "consensus": {
+      "protocol": "mysticeti",
+      "leader_count": 1
+     },
+     "dag": {
+      "build": "reactive",
+      "design": {
+       "kpartial": {
+        "depth": 6,
+        "sparse": true
+       }
+      },
+      "sync": {
+       "stream_backlog": true,
+       "resubscribe_ms": 1000,
+       "pull": {
+        "timer_ms": 100,
+        "adaptive": {}
+       }
+      }
+     }
+    },
+    "load_generator": {
+     "load": 20,
+     "transaction_size": 64,
+     "initial_delay": "0s"
+    },
+    "loss": {
+     "packet_loss": 0.01
+    }
+   }
+  },
+  {
+   "name": "mysticeti-n4-equivocating-leader",
+   "set": {
+    "committee_size": 4,
+    "duration_secs": 10,
+    "replica_parameters": {
+     "consensus": {
+      "protocol": "mysticeti",
+      "leader_count": 1
+     },
+     "dag": {
+      "build": "reactive",
+      "design": {
+       "kpartial": {
+        "depth": 6,
+        "sparse": true
+       }
+      },
+      "sync": {
+       "stream_backlog": true,
+       "resubscribe_ms": 1000,
+       "pull": {
+        "timer_ms": 100,
+        "adaptive": {}
+       }
+      }
+     }
+    },
+    "load_generator": {
+     "load": 20,
+     "transaction_size": 64,
+     "initial_delay": "0s"
+    },
+    "equivocating_leaders": [
+     1
+    ]
+   }
+  },
+  {
+   "name": "mysticeti-n7-reliable",
+   "set": {
+    "committee_size": 7,
+    "duration_secs": 10,
+    "replica_parameters": {
+     "consensus": {
+      "protocol": "mysticeti",
+      "leader_count": 1
+     },
+     "dag": {
+      "build": "reactive",
+      "design": {
+       "kpartial": {
+        "depth": 6,
+        "sparse": true
+       }
+      },
+      "sync": {
+       "stream_backlog": true,
+       "resubscribe_ms": 1000,
+       "pull": {
+        "timer_ms": 100,
+        "adaptive": {}
+       }
+      }
+     }
+    },
+    "load_generator": {
+     "load": 20,
+     "transaction_size": 64,
+     "initial_delay": "0s"
+    }
+   }
+  },
+  {
+   "name": "mysticeti-n7-loss-1pct",
+   "set": {
+    "committee_size": 7,
+    "duration_secs": 10,
+    "replica_parameters": {
+     "consensus": {
+      "protocol": "mysticeti",
+      "leader_count": 1
+     },
+     "dag": {
+      "build": "reactive",
+      "design": {
+       "kpartial": {
+        "depth": 6,
+        "sparse": true
+       }
+      },
+      "sync": {
+       "stream_backlog": true,
+       "resubscribe_ms": 1000,
+       "pull": {
+        "timer_ms": 100,
+        "adaptive": {}
+       }
+      }
+     }
+    },
+    "load_generator": {
+     "load": 20,
+     "transaction_size": 64,
+     "initial_delay": "0s"
+    },
+    "loss": {
+     "packet_loss": 0.01
+    }
+   }
+  },
+  {
+   "name": "mysticeti-n7-equivocating-leader",
+   "set": {
+    "committee_size": 7,
+    "duration_secs": 10,
+    "replica_parameters": {
+     "consensus": {
+      "protocol": "mysticeti",
+      "leader_count": 1
+     },
+     "dag": {
+      "build": "reactive",
+      "design": {
+       "kpartial": {
+        "depth": 6,
+        "sparse": true
+       }
+      },
+      "sync": {
+       "stream_backlog": true,
+       "resubscribe_ms": 1000,
+       "pull": {
+        "timer_ms": 100,
+        "adaptive": {}
+       }
+      }
+     }
+    },
+    "load_generator": {
+     "load": 20,
+     "transaction_size": 64,
+     "initial_delay": "0s"
+    },
+    "equivocating_leaders": [
+     1
+    ]
+   }
+  },
+  {
+   "name": "blue-bottle-n4-reliable",
+   "set": {
+    "committee_size": 4,
+    "duration_secs": 10,
+    "replica_parameters": {
+     "consensus": {
+      "protocol": "blue-bottle-partially-synchronous",
+      "leader_count": 1
+     },
+     "dag": {
+      "build": "reactive",
+      "design": {
+       "kpartial": {
+        "depth": 6,
+        "sparse": true
+       }
+      },
+      "sync": {
+       "stream_backlog": true,
+       "resubscribe_ms": 1000,
+       "pull": {
+        "timer_ms": 100,
+        "adaptive": {}
+       }
+      }
+     }
+    },
+    "load_generator": {
+     "load": 20,
+     "transaction_size": 64,
+     "initial_delay": "0s"
+    }
+   }
+  },
+  {
+   "name": "blue-bottle-n4-loss-1pct",
+   "set": {
+    "committee_size": 4,
+    "duration_secs": 10,
+    "replica_parameters": {
+     "consensus": {
+      "protocol": "blue-bottle-partially-synchronous",
+      "leader_count": 1
+     },
+     "dag": {
+      "build": "reactive",
+      "design": {
+       "kpartial": {
+        "depth": 6,
+        "sparse": true
+       }
+      },
+      "sync": {
+       "stream_backlog": true,
+       "resubscribe_ms": 1000,
+       "pull": {
+        "timer_ms": 100,
+        "adaptive": {}
+       }
+      }
+     }
+    },
+    "load_generator": {
+     "load": 20,
+     "transaction_size": 64,
+     "initial_delay": "0s"
+    },
+    "loss": {
+     "packet_loss": 0.01
+    }
+   }
+  },
+  {
+   "name": "blue-bottle-n4-equivocating-leader",
+   "set": {
+    "committee_size": 4,
+    "duration_secs": 10,
+    "replica_parameters": {
+     "consensus": {
+      "protocol": "blue-bottle-partially-synchronous",
+      "leader_count": 1
+     },
+     "dag": {
+      "build": "reactive",
+      "design": {
+       "kpartial": {
+        "depth": 6,
+        "sparse": true
+       }
+      },
+      "sync": {
+       "stream_backlog": true,
+       "resubscribe_ms": 1000,
+       "pull": {
+        "timer_ms": 100,
+        "adaptive": {}
+       }
+      }
+     }
+    },
+    "load_generator": {
+     "load": 20,
+     "transaction_size": 64,
+     "initial_delay": "0s"
+    },
+    "equivocating_leaders": [
+     1
+    ]
+   }
+  },
+  {
+   "name": "blue-bottle-n7-reliable",
+   "set": {
+    "committee_size": 7,
+    "duration_secs": 10,
+    "replica_parameters": {
+     "consensus": {
+      "protocol": "blue-bottle-partially-synchronous",
+      "leader_count": 1
+     },
+     "dag": {
+      "build": "reactive",
+      "design": {
+       "kpartial": {
+        "depth": 6,
+        "sparse": true
+       }
+      },
+      "sync": {
+       "stream_backlog": true,
+       "resubscribe_ms": 1000,
+       "pull": {
+        "timer_ms": 100,
+        "adaptive": {}
+       }
+      }
+     }
+    },
+    "load_generator": {
+     "load": 20,
+     "transaction_size": 64,
+     "initial_delay": "0s"
+    }
+   }
+  },
+  {
+   "name": "blue-bottle-n7-loss-1pct",
+   "set": {
+    "committee_size": 7,
+    "duration_secs": 10,
+    "replica_parameters": {
+     "consensus": {
+      "protocol": "blue-bottle-partially-synchronous",
+      "leader_count": 1
+     },
+     "dag": {
+      "build": "reactive",
+      "design": {
+       "kpartial": {
+        "depth": 6,
+        "sparse": true
+       }
+      },
+      "sync": {
+       "stream_backlog": true,
+       "resubscribe_ms": 1000,
+       "pull": {
+        "timer_ms": 100,
+        "adaptive": {}
+       }
+      }
+     }
+    },
+    "load_generator": {
+     "load": 20,
+     "transaction_size": 64,
+     "initial_delay": "0s"
+    },
+    "loss": {
+     "packet_loss": 0.01
+    }
+   }
+  },
+  {
+   "name": "blue-bottle-n7-equivocating-leader",
+   "set": {
+    "committee_size": 7,
+    "duration_secs": 10,
+    "replica_parameters": {
+     "consensus": {
+      "protocol": "blue-bottle-partially-synchronous",
+      "leader_count": 1
+     },
+     "dag": {
+      "build": "reactive",
+      "design": {
+       "kpartial": {
+        "depth": 6,
+        "sparse": true
+       }
+      },
+      "sync": {
+       "stream_backlog": true,
+       "resubscribe_ms": 1000,
+       "pull": {
+        "timer_ms": 100,
+        "adaptive": {}
+       }
+      }
+     }
+    },
+    "load_generator": {
+     "load": 20,
+     "transaction_size": 64,
+     "initial_delay": "0s"
+    },
+    "equivocating_leaders": [
+     1
+    ]
+   }
+  }
+ ],
+ "seeds": [
+  1
+ ]
+}

@@ -42,7 +42,7 @@ pub async fn networks_and_addresses(
             .zip(metrics.iter())
             .enumerate()
             .map(|(i, (address, metrics))| {
-                Network::from_socket_addresses(&addresses, i, *address, metrics.clone())
+                Network::from_socket_addresses(&addresses, i, *address, metrics.clone(), None)
             });
     let networks = join_all(networks).await;
     (networks, addresses)
@@ -119,6 +119,13 @@ pub fn build_dag(
     }
 
     includes
+}
+
+/// Insert `block` into `storage` as admitted, for tests that build their own blocks.
+pub fn insert_block(storage: &mut Storage, block: Data<Block>) -> BlockReference {
+    let reference = *block.reference();
+    storage.insert_block(block);
+    reference
 }
 
 pub fn build_dag_layer(
@@ -240,4 +247,13 @@ pub fn build_partial_split_chain(
         storage,
     );
     (final_support, final_blames)
+}
+
+/// A test block at `(author, round)` of about `bytes` serialized bytes, made large by its
+/// references.
+pub fn sized_block(author: u64, round: RoundNumber, bytes: usize) -> Data<Block> {
+    let includes = (0..bytes as u64 / 48)
+        .map(|i| BlockReference::new_test(i % 50, round - 1))
+        .collect();
+    Data::new(Block::new_for_test(Authority::new(author), round, includes))
 }

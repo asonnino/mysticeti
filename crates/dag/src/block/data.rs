@@ -9,12 +9,18 @@ use std::{
 };
 
 use minibytes::Bytes;
-use serde::{
-    Deserialize, Deserializer, Serialize, Serializer,
-    de::{DeserializeOwned, Error},
-};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
-/// Reference-counted wrapper that pairs a value with its bincode-serialized bytes.
+/// A value with its own byte encoding, which [`Data`] caches.
+pub trait Encode: Sized {
+    /// The bytes of `self`.
+    fn encode(&self) -> Vec<u8>;
+
+    /// The value encoded in `bytes`.
+    fn decode(bytes: &[u8]) -> bincode::Result<Self>;
+}
+
+/// Reference-counted wrapper that pairs a value with its encoded bytes ([`Encode`]).
 /// Serialization is performed once at creation; subsequent serializations emit the
 /// cached bytes directly.
 ///
@@ -29,10 +35,10 @@ struct DataInner<T> {
     serialized: Bytes,
 }
 
-impl<T: Serialize + DeserializeOwned> Data<T> {
+impl<T: Encode> Data<T> {
     /// Create a new `Data<T>` by serializing `t` into a cached byte buffer.
     pub fn new(t: T) -> Self {
-        let serialized = bincode::serialize(&t).expect("Serialization should not fail");
+        let serialized = t.encode();
         let serialized: Bytes = serialized.into();
         memory_tracking::track_alloc(serialized.len());
         Self(Arc::new(DataInner { t, serialized }))
@@ -44,7 +50,7 @@ impl<T: Serialize + DeserializeOwned> Data<T> {
     pub fn from_bytes(bytes: Bytes) -> bincode::Result<Self> {
         memory_tracking::track_alloc(bytes.len());
         let inner = DataInner {
-            t: bincode::deserialize(&bytes)?,
+            t: T::decode(&bytes)?,
             serialized: bytes,
         };
         Ok(Self(Arc::new(inner)))
@@ -64,7 +70,7 @@ impl<T> Deref for Data<T> {
     }
 }
 
-impl<T: Serialize> Serialize for Data<T> {
+impl<T> Serialize for Data<T> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -79,13 +85,13 @@ impl<T> Drop for DataInner<T> {
     }
 }
 
-impl<'de, T: DeserializeOwned> Deserialize<'de> for Data<T> {
+impl<'de, T: Encode> Deserialize<'de> for Data<T> {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
         let serialized = Vec::<u8>::deserialize(deserializer)?;
-        let Ok(t) = bincode::deserialize(&serialized) else {
+        let Ok(t) = T::decode(&serialized) else {
             return Err(D::Error::custom("Failed to deserialize inner bytes"));
         };
         memory_tracking::track_alloc(serialized.len());

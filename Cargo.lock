@@ -1236,10 +1236,12 @@ dependencies = [
  "prometheus",
  "rand 0.8.8",
  "reqwest",
+ "rustc-hash",
  "seahash",
  "serde",
  "serde_json",
  "serde_yaml",
+ "socket2",
  "tabled",
  "tempfile",
  "thiserror 2.0.21",
@@ -4110,6 +4112,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 name = "simulator"
 version = "0.1.0"
 dependencies = [
+ "bincode",
  "consensus",
  "dag",
  "eyre",

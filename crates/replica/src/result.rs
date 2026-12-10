@@ -17,6 +17,7 @@ use std::time::Duration;
 use blake2::Blake2b;
 use dag::{
     crypto::CryptoHash,
+    events::Event,
     metrics::MetricsSnapshot,
     storage::{CommitData, Storage},
 };
@@ -133,6 +134,8 @@ pub struct RunResult<C> {
     pub storages: Vec<Storage>,
     /// In-run metrics snapshots, oldest first; empty unless the runner samples.
     pub samples: Vec<MetricsSample>,
+    /// Every replica's events, in the order recorded; empty unless the runner records them.
+    pub events: Vec<Event>,
 }
 
 impl<C> RunResult<C> {
@@ -154,11 +157,17 @@ impl<C> RunResult<C> {
             kind,
             storages,
             samples: Vec::new(),
+            events: Vec::new(),
         }
     }
 
     pub fn with_samples(mut self, samples: Vec<MetricsSample>) -> Self {
         self.samples = samples;
+        self
+    }
+
+    pub fn with_events(mut self, events: Vec<Event>) -> Self {
+        self.events = events;
         self
     }
 }

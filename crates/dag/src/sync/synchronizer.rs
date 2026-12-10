@@ -1,21 +1,31 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use futures::future::join_all;
+use rustc_hash::FxHashMap;
 use tokio::sync::mpsc;
 
 use crate::{
     authority::Authority,
-    block::{BlockReference, RoundNumber},
+    block::{Block, BlockReference, RoundNumber},
+    config::Design,
     consensus::DagConsensus,
     context::{Ctx, ctx_select},
     core::core_thread::CoreDispatch,
-    metrics::{Metrics, SyncRequestFulfilled},
+    data::Data,
+    metrics::{MessageKind, Metrics, SyncRequestFulfilled},
     sync::{
+        coding, fragments,
         net_sync::{self, NetworkSyncerInner},
         network::NetworkMessage,
+        pull_control::PullControl,
+        queueing::QueueingMonitor,
     },
 };
 
@@ -43,10 +53,46 @@ pub struct BlockDisseminator<C: Ctx, D: DagConsensus> {
     sender: mpsc::Sender<NetworkMessage>,
     inner: Arc<NetworkSyncerInner<C, D>>,
     own_blocks: Option<C::JoinHandle<Option<()>>>,
+    /// Under the K-partial designs, the stream of the subscriber's older backlog, sent beside
+    /// the recent blocks (see [`Self::disseminate_own_blocks`]).
+    own_history: Option<C::JoinHandle<Option<()>>>,
     other_blocks: Vec<C::JoinHandle<Option<()>>>,
+    /// The queue of the peer's requests, and the task that answers them.
+    responder: Option<Responder<C>>,
     parameters: SynchronizerParameters,
     metrics: Arc<Metrics>,
 }
+
+/// The queue of a peer's requests, and the task that answers them.
+type Responder<C> = (mpsc::Sender<Request>, <C as Ctx>::JoinHandle<Option<()>>);
+
+/// A peer's request: for blocks, or for the votes for claimed blocks.
+#[derive(Debug)]
+pub enum Request {
+    Blocks(Vec<BlockReference>),
+    Votes(Vec<BlockReference>),
+    /// The fragments of one block, by index.
+    Fragments(BlockReference, Vec<u16>),
+    /// The blocks at slots of a block's window.
+    Window(BlockReference, Vec<(Authority, RoundNumber)>),
+}
+
+impl Request {
+    /// Whether the request names more blocks, slots or fragments than a peer answers.
+    fn too_long(&self) -> bool {
+        match self {
+            Self::Blocks(references) | Self::Votes(references) => {
+                references.len() > net_sync::MAXIMUM_BLOCK_REQUEST
+            }
+            Self::Fragments(_, indices) => indices.len() > net_sync::MAXIMUM_FRAGMENT_REQUEST,
+            Self::Window(_, slots) => slots.len() > net_sync::MAXIMUM_BLOCK_REQUEST,
+        }
+    }
+}
+
+/// Most requests from one peer queued for an answer; a request beyond them is dropped, and the
+/// peer asks again.
+const QUEUED_REQUESTS: usize = 16;
 
 impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
     pub fn new(
@@ -59,76 +105,218 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             sender,
             inner,
             own_blocks: None,
+            own_history: None,
             other_blocks: Vec::new(),
+            responder: None,
             parameters,
             metrics,
         }
     }
 
-    pub async fn shutdown(mut self) {
-        let mut waiters = Vec::with_capacity(1 + self.other_blocks.len());
-        if let Some(handle) = self.own_blocks.take() {
-            C::abort(&handle);
-            waiters.push(handle);
+    pub async fn shutdown(self) {
+        let handles: Vec<_> = self
+            .own_blocks
+            .into_iter()
+            .chain(self.own_history)
+            .chain(self.other_blocks)
+            .chain(self.responder.map(|(_, handle)| handle))
+            .collect();
+        for handle in &handles {
+            C::abort(handle);
         }
-        for handle in self.other_blocks {
-            C::abort(&handle);
-            waiters.push(handle);
-        }
-        join_all(waiters).await;
+        join_all(handles).await;
     }
 
-    pub async fn send_blocks(
-        &mut self,
+    /// Queue a request from `peer` for an answer by the responder task, without waiting: the
+    /// connection keeps reading while the answers wait for room on the link. Two replicas that
+    /// each waited to answer the other, with both links full, would stop reading for good.
+    /// `None` once the responder has stopped, or if the request names too much.
+    pub fn request_blocks(&mut self, peer: Authority, request: Request) -> Option<()> {
+        if request.too_long() {
+            return None;
+        }
+        let (requests, _) = self.responder.get_or_insert_with(|| {
+            let (sender, receiver) = mpsc::channel(QUEUED_REQUESTS);
+            let handle = C::spawn(Self::respond(
+                self.sender.clone(),
+                self.inner.clone(),
+                self.metrics.clone(),
+                peer,
+                receiver,
+            ));
+            (sender, handle)
+        });
+        match requests.try_send(request) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Some(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
+        }
+    }
+
+    /// Answer `peer`'s requests in order: each block held, then the references not held.
+    async fn respond(
+        sender: mpsc::Sender<NetworkMessage>,
+        inner: Arc<NetworkSyncerInner<C, D>>,
+        metrics: Arc<Metrics>,
         peer: Authority,
-        references: Vec<BlockReference>,
+        mut requests: mpsc::Receiver<Request>,
     ) -> Option<()> {
-        let mut missing = Vec::new();
-        for reference in references {
-            let stored_block = self.inner.block_reader.get_block(reference);
-            let found = stored_block.is_some();
-            match stored_block {
-                Some(block) => self.sender.send(NetworkMessage::Block(block)).await.ok()?,
-                None => missing.push(reference),
+        while let Some(request) = requests.recv().await {
+            let references = match request {
+                Request::Blocks(references) => references,
+                // Every block held at each slot: of twins, the requester keeps those it needs.
+                Request::Window(_root, slots) => slots
+                    .into_iter()
+                    .flat_map(|(author, round)| {
+                        inner
+                            .block_reader
+                            .get_blocks_at_authority_round(author, round)
+                    })
+                    .map(|block| *block.reference())
+                    .collect(),
+                Request::Votes(claimed) => {
+                    for claimed in claimed {
+                        for vote in inner.block_reader.get_blocks_by_round(claimed.round + 1) {
+                            if vote.includes().contains(&claimed) {
+                                let message = NetworkMessage::Block(vote, inner.stamp());
+                                send(&sender, &metrics, MessageKind::Response, message).await?
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Request::Fragments(reference, indices) => {
+                    let block = match inner.block_reader.get_block(reference) {
+                        Some(block) => Some(block),
+                        None if !inner.design.is_stock() => inner
+                            .syncer
+                            .held_blocks(vec![reference])
+                            .await
+                            .into_iter()
+                            .next(),
+                        None => None,
+                    };
+                    let (kind, message) = match block {
+                        Some(block) => {
+                            let fragments = fragments::split(&block, |i| indices.contains(&i));
+                            let message = NetworkMessage::Fragments(fragments, inner.stamp());
+                            (MessageKind::Response, message)
+                        }
+                        None => (
+                            MessageKind::NotFound,
+                            NetworkMessage::BlockNotFound(vec![reference]),
+                        ),
+                    };
+                    send(&sender, &metrics, kind, message).await?;
+                    continue;
+                }
+            };
+            let mut missing = Vec::new();
+            for reference in references {
+                let stored_block = inner.block_reader.get_block(reference);
+                let found = stored_block.is_some();
+                match stored_block {
+                    Some(block) => {
+                        let message = NetworkMessage::Block(block, inner.stamp());
+                        send(&sender, &metrics, MessageKind::Response, message).await?
+                    }
+                    None => missing.push(reference),
+                }
+                metrics.inc_block_sync_requests_received(peer, SyncRequestFulfilled::from(found));
             }
-            self.metrics
-                .inc_block_sync_requests_received(peer, SyncRequestFulfilled::from(found));
+            // Under K-partial admission a block may be held long before it is admitted (its
+            // author's chain may have a hole below): answer with those too.
+            if !inner.design.is_stock() && !missing.is_empty() {
+                let held = inner.syncer.held_blocks(missing.clone()).await;
+                missing.retain(|reference| !held.iter().any(|b| b.reference() == reference));
+                for block in held {
+                    let message = NetworkMessage::Block(block, inner.stamp());
+                    send(&sender, &metrics, MessageKind::Response, message).await?
+                }
+            }
+            let message = NetworkMessage::BlockNotFound(missing);
+            send(&sender, &metrics, MessageKind::NotFound, message).await?;
         }
-        self.sender
-            .send(NetworkMessage::BlockNotFound(missing))
-            .await
-            .ok()
+        None
     }
 
+    /// Stream the subscriber the replica's own blocks above `round`. Under the K-partial
+    /// designs with the backlog streamed, the stream starts at most K + 2 rounds below the latest
+    /// own block, and the subscriber asks for the rounds it skipped later ([`Self::stream_history`]).
+    /// A subscribe from at most one round below the latest own block leaves a running stream as
+    /// it is.
     pub async fn disseminate_own_blocks(&mut self, round: RoundNumber) {
-        if let Some(existing) = self.own_blocks.take() {
-            C::abort(&existing);
-            existing.await.ok();
+        let latest = self
+            .inner
+            .block_reader
+            .last_own_block_ref()
+            .map_or(0, |r| r.round);
+        if self.own_blocks.is_some() && round + 1 >= latest {
+            return;
         }
-
+        stop::<C>(self.own_blocks.take()).await;
+        let mut from = round;
+        if let Design::Kpartial { depth, .. } = self.inner.design
+            && self.inner.sync.stream_backlog
+        {
+            from = from.max(latest.saturating_sub(depth + 2));
+        }
         let handle = C::spawn(Self::stream_own_blocks(
             self.sender.clone(),
             self.inner.clone(),
-            round,
+            from,
+            None,
             self.parameters.batch_size,
+            self.metrics.clone(),
         ));
         self.own_blocks = Some(handle);
     }
 
+    /// Stream the subscriber the replica's own blocks above `from` up to `until`, beside the
+    /// live stream; a later request replaces an earlier one.
+    pub async fn stream_history(&mut self, from: RoundNumber, until: RoundNumber) {
+        stop::<C>(self.own_history.take()).await;
+        self.own_history = Some(C::spawn(Self::stream_own_blocks(
+            self.sender.clone(),
+            self.inner.clone(),
+            from,
+            Some(until),
+            self.parameters.batch_size,
+            self.metrics.clone(),
+        )));
+    }
+
+    /// Stream the replica's own blocks above `round`, batch after batch: up to `until`, then
+    /// stop; or, without `until`, each new block as it is built.
     async fn stream_own_blocks(
         to: mpsc::Sender<NetworkMessage>,
         inner: Arc<NetworkSyncerInner<C, D>>,
         mut round: RoundNumber,
+        until: Option<RoundNumber>,
         batch_size: usize,
+        metrics: Arc<Metrics>,
     ) -> Option<()> {
         loop {
             let notified = inner.notify.notified();
             let blocks = inner.block_reader.get_own_blocks(round, batch_size);
-            for block in blocks {
-                round = block.round();
-                to.send(NetworkMessage::Block(block)).await.ok()?;
+            let full = blocks.len() == batch_size;
+            if until.is_some() && blocks.is_empty() {
+                return Some(());
             }
-            notified.await
+            for block in blocks {
+                if until.is_some_and(|until| block.round() > until) {
+                    return Some(());
+                }
+                round = block.round();
+                let message = NetworkMessage::Block(block, inner.stamp());
+                send(&to, &metrics, MessageKind::Push, message).await?;
+            }
+            match until {
+                Some(until) if round >= until => return Some(()),
+                Some(_) => {}
+                // A full batch may leave more behind it: with a backlog, read on at once.
+                None if !(inner.sync.stream_backlog && full) => notified.await,
+                None => {}
+            }
         }
     }
 
@@ -145,6 +333,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
             author,
             self.parameters.batch_size,
             self.parameters.stream_interval,
+            self.metrics.clone(),
         ));
         self.other_blocks.push(handle);
     }
@@ -156,6 +345,7 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
         author: Authority,
         batch_size: usize,
         stream_interval: Duration,
+        metrics: Arc<Metrics>,
     ) -> Option<()> {
         loop {
             let blocks = inner
@@ -163,10 +353,30 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockDisseminator<C, D> {
                 .get_others_blocks(round, author, batch_size);
             for block in blocks {
                 round = block.round();
-                to.send(NetworkMessage::Block(block)).await.ok()?;
+                let message = NetworkMessage::Block(block, inner.stamp());
+                send(&to, &metrics, MessageKind::Relay, message).await?;
             }
             C::sleep(stream_interval).await;
         }
+    }
+}
+
+/// Count `message` as sent, of `kind`, and send it to `to`; `None` once `to` is closed.
+pub(crate) async fn send(
+    to: &mpsc::Sender<NetworkMessage>,
+    metrics: &Metrics,
+    kind: MessageKind,
+    message: NetworkMessage,
+) -> Option<()> {
+    metrics.observe_message_sent(kind, &message);
+    to.send(message).await.ok()
+}
+
+/// Abort the task of `handle`, if any, and wait for it to end.
+async fn stop<C: Ctx>(handle: Option<C::JoinHandle<Option<()>>>) {
+    if let Some(handle) = handle {
+        C::abort(&handle);
+        handle.await.ok();
     }
 }
 
@@ -226,6 +436,75 @@ struct BlockFetcherWorker<C: Ctx, D: DagConsensus> {
     metrics: Arc<Metrics>,
     missing: HashMap<BlockReference, Duration>,
     enable: bool,
+    /// The blocks, and the votes for claimed blocks, the pull is after, when the sync
+    /// parameters configure one.
+    pulls: HashMap<Want, Pull>,
+    /// The pull's congestion control, when it is adaptive.
+    control: Option<PullControl>,
+    /// The coded symbols sent, when the sync parameters configure coding.
+    symbols: SymbolSender,
+}
+
+/// What the sender of coded symbols keeps.
+#[derive(Default)]
+struct SymbolSender {
+    /// The batches sent on a trigger: the round, and whether on building it (else on holding
+    /// whole blocks of it from `f + 1` other authors).
+    triggered: BTreeSet<(RoundNumber, bool)>,
+    /// When each block held whole was first seen, for the recent arrivals.
+    seen: FxHashMap<BlockReference, Duration>,
+    /// When symbols were last sent.
+    last_sent: Duration,
+    /// The wait before the next idle batch; it doubles after each.
+    idle_wait: Option<Duration>,
+    /// The batches sent, which vary the seeds.
+    batches: u64,
+    /// The place among the peers of the next symbol's receiver: symbols go to the peers in turn,
+    /// each sender starting at its own place.
+    next_peer: Option<usize>,
+}
+
+/// What the pull is after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Want {
+    /// A block referenced but not held.
+    Block(BlockReference),
+    /// The votes for a claimed block, from a quorum.
+    Votes(BlockReference),
+    /// The block at a slot `(author, round)` of a held block's window, by its window bitmap:
+    /// the held block (the root) and the slot.
+    Slot(BlockReference, Authority, RoundNumber),
+}
+
+impl Want {
+    /// The block wanted, or, for a slot, the root whose window names it.
+    fn reference(&self) -> BlockReference {
+        match self {
+            Self::Block(reference) | Self::Votes(reference) | Self::Slot(reference, ..) => {
+                *reference
+            }
+        }
+    }
+
+    /// The round of what is wanted.
+    fn round(&self) -> RoundNumber {
+        match self {
+            Self::Slot(_, _, round) => *round,
+            _ => self.reference().round,
+        }
+    }
+}
+
+/// One block, or the votes for one, the pull is after.
+struct Pull {
+    /// The requests sent for it so far.
+    tries: u32,
+    /// When it is next due.
+    next_at: Duration,
+    /// When the last request for it was sent.
+    sent_at: Duration,
+    /// The peer asked last, and the share of that peer's request queue the request takes.
+    asked: Option<(Authority, usize)>,
 }
 
 impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
@@ -236,6 +515,12 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
         metrics: Arc<Metrics>,
         enable: bool,
     ) -> Self {
+        let control = inner
+            .sync
+            .pull
+            .as_ref()
+            .and_then(|pull| pull.adaptive.clone())
+            .map(PullControl::new);
         Self {
             id,
             inner,
@@ -245,14 +530,25 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
             metrics,
             missing: Default::default(),
             enable,
+            pulls: Default::default(),
+            control,
+            symbols: Default::default(),
         }
     }
 
     async fn run(mut self) -> Option<()> {
+        let interval = match &self.inner.sync.pull {
+            Some(pull) => Duration::from_millis(pull.tick_ms.max(1)),
+            None => self.parameters.sample_precision,
+        };
         loop {
             ctx_select! { C;
-                _ = C::sleep(self.parameters.sample_precision) => {
-                    self.sync_strategy().await
+                _ = C::sleep(interval) => {
+                    if self.inner.sync.pull.is_some() {
+                        self.pull_strategy().await
+                    } else {
+                        self.sync_strategy().await
+                    }
                 }
                 message = self.receiver.recv() => {
                     match message {
@@ -271,6 +567,499 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                 }
             }
         }
+    }
+
+    /// Request each missing block from its holders in turn, then from every peer: once it has
+    /// been missing for the pull timer (at once when the replica is behind or the block is two
+    /// rounds or more below the quorum round), again after each retry interval, and no more once
+    /// it is more than the pull depth below the lowest undecided leader.
+    async fn pull_strategy(&mut self) {
+        let Some(pull) = self.inner.sync.pull.clone().filter(|_| self.enable) else {
+            return;
+        };
+        let now = C::timestamp_utc();
+        let state = self.inner.syncer.pull_state().await;
+        // The blocks held whole are kept a few rounds, for late fragments and for coding.
+        let keep = self.inner.sync.coding.as_ref().map_or(8, |c| c.keep_rounds);
+        self.inner
+            .decoder()
+            .prune_below(state.quorum_round.saturating_sub(keep));
+        self.send_symbols(state.quorum_round, now);
+        let mut wants: Vec<(Want, Vec<Authority>)> = state
+            .missing
+            .into_iter()
+            .map(|(reference, holders)| (Want::Block(reference), holders))
+            .chain(
+                state
+                    .unbacked
+                    .into_iter()
+                    .map(|(claimed, claimers)| (Want::Votes(claimed), claimers)),
+            )
+            .collect();
+        // The gaps in the windows of held blocks, by their bitmaps: each slot from the root's
+        // holders, rotated by its place in the gap, so that one gap is asked of several holders
+        // at once.
+        for gap in state.gaps {
+            for (i, (author, round)) in gap.slots.into_iter().enumerate() {
+                let mut holders = gap.holders.clone();
+                if !holders.is_empty() {
+                    let len = holders.len();
+                    holders.rotate_left(i % len);
+                }
+                wants.push((Want::Slot(gap.root, author, round), holders));
+            }
+        }
+        // The blocks held in part are wanted too, from the peer that sent their fragments first:
+        // a block may be referenced by no block held yet. Those the pull would no longer ask for
+        // are dropped.
+        let mut partial: HashSet<BlockReference> = HashSet::new();
+        {
+            let mut reassembly = self.inner.fragments();
+            if let Some(depth) = pull.depth {
+                reassembly.prune_below(state.lowest_undecided.saturating_sub(depth));
+            }
+            for (reference, from) in reassembly.partials() {
+                partial.insert(reference);
+                match wants
+                    .iter_mut()
+                    .find(|(want, _)| *want == Want::Block(reference))
+                {
+                    Some((_, holders)) => {
+                        holders.retain(|holder| *holder != from);
+                        holders.insert(0, from);
+                    }
+                    None => wants.push((Want::Block(reference), vec![from])),
+                }
+            }
+        }
+        let wanted: HashSet<Want> = wants.iter().map(|(want, _)| *want).collect();
+        // Arrived, by the answer or otherwise; the response time of a block requested more than
+        // once is ambiguous. Fed to the control in a fixed order, so that runs repeat.
+        let mut arrived: Vec<(Want, Option<Duration>)> = Vec::new();
+        self.pulls.retain(|want, entry| {
+            let wanted = wanted.contains(want);
+            if !wanted && entry.tries > 0 {
+                arrived.push((
+                    *want,
+                    (entry.tries == 1).then(|| now.saturating_sub(entry.sent_at)),
+                ));
+            }
+            wanted
+        });
+        if let Some(control) = self.control.as_mut() {
+            arrived.sort_by_key(|(want, _)| *want);
+            for (_, response_time) in arrived {
+                control.arrived(response_time);
+            }
+            control.tick(now, || {
+                self.inner
+                    .queueing
+                    .as_ref()
+                    .and_then(QueueingMonitor::take_mean)
+            });
+        }
+        let timer = Duration::from_millis(pull.timer_ms);
+        // The share of each peer's queue of requests taken by requests still in flight: a peer
+        // drops a request that finds its queue full, unanswered, and the want then waits out its
+        // retry, which backs off.
+        let capacity = QUEUED_REQUESTS * net_sync::MAXIMUM_BLOCK_REQUEST;
+        let mut queued: HashMap<Authority, usize> = HashMap::new();
+        for entry in self.pulls.values() {
+            if let Some((peer, share)) = entry.asked
+                && entry.tries > 0
+                && now < entry.next_at
+            {
+                *queued.entry(peer).or_default() += share;
+            }
+        }
+        // References that may still be sent this tick: the window less those in flight.
+        let mut budget = self.control.as_ref().map(|control| {
+            let in_flight = self
+                .pulls
+                .values()
+                .filter(|entry| entry.tries > 0 && now < entry.next_at)
+                .count();
+            control.window().saturating_sub(in_flight)
+        });
+        let mut requests: BTreeMap<Authority, Vec<Want>> = BTreeMap::new();
+        for (want, holders) in wants {
+            let reference = want.reference();
+            if pull
+                .depth
+                .is_some_and(|depth| want.round() + depth < state.lowest_undecided)
+            {
+                self.pulls.remove(&want);
+                continue;
+            }
+            // With coding, a block held in part waits for its repair deadline: symbols may
+            // complete it.
+            let repairing = self.inner.sync.coding.is_some()
+                && matches!(want, Want::Block(reference) if partial.contains(&reference));
+            let first = match &self.inner.sync.coding {
+                Some(coding) if repairing => Duration::from_millis(coding.repair_ms),
+                _ => timer,
+            };
+            let entry = self.pulls.entry(want).or_insert(Pull {
+                tries: 0,
+                next_at: now + first,
+                sent_at: now,
+                asked: None,
+            });
+            let old = want.round() + 2 <= state.quorum_round && !repairing;
+            if (state.behind || old) && entry.tries == 0 {
+                entry.next_at = entry.next_at.min(now);
+            }
+            if now < entry.next_at {
+                continue;
+            }
+            if budget == Some(0) {
+                continue;
+            }
+            // The holders known (or the block's author), each tried twice in turn, then every
+            // peer in turn from a place that depends on the slot, so that many wants spread over
+            // the peers; of these, from the one this try rotates to, the first connected with
+            // room in its queue.
+            let mut known = holders.clone();
+            if known.is_empty() {
+                known.push(reference.authority);
+            }
+            let tries = entry.tries as usize;
+            let candidates: Vec<Authority> = if tries < 2 * known.len() {
+                let start = tries % known.len();
+                known[start..]
+                    .iter()
+                    .chain(&known[..start])
+                    .copied()
+                    .collect()
+            } else {
+                let mut peers: Vec<Authority> = self.senders.keys().copied().collect();
+                peers.sort();
+                if !peers.is_empty() {
+                    let offset = reference.authority.index() + reference.round as usize;
+                    let start = (tries - 2 * known.len() + offset) % peers.len();
+                    peers.rotate_left(start);
+                }
+                peers
+            };
+            // A request names up to `MAXIMUM_BLOCK_REQUEST` blocks or slots, but asks for the
+            // fragments of one block.
+            let share = if partial.contains(&reference) {
+                net_sync::MAXIMUM_BLOCK_REQUEST
+            } else {
+                1
+            };
+            let Some(peer) = candidates.into_iter().find(|peer| {
+                *peer != self.id
+                    && self.senders.contains_key(peer)
+                    && queued.get(peer).copied().unwrap_or(0) + share <= capacity
+            }) else {
+                continue;
+            };
+            if let Some(budget) = budget.as_mut() {
+                *budget -= 1;
+            }
+            // With adaptive coding, a first pull of a block that symbols covered is a miss:
+            // they were too few to decode it.
+            let slot = match want {
+                Want::Block(reference) => Some((reference.authority, reference.round)),
+                Want::Slot(_, author, round) => Some((author, round)),
+                Want::Votes(_) => None,
+            };
+            if tries == 0
+                && !state.behind
+                && let Some(slot) = slot
+                && let Some(mut loss) = self.inner.loss()
+                && self.inner.decoder().covers(&slot)
+            {
+                loss.miss();
+            }
+            *queued.entry(peer).or_default() += share;
+            entry.asked = Some((peer, share));
+            requests.entry(peer).or_default().push(want);
+        }
+        // Only a request sent counts as a try: one that finds the peer's queue full is due
+        // again at the next tick.
+        for (peer, wants) in requests {
+            let Some(sender) = self.senders.get(&peer) else {
+                continue;
+            };
+            let mut by_root: BTreeMap<BlockReference, Vec<Want>> = BTreeMap::new();
+            let mut parts: Vec<(Want, Vec<u16>)> = Vec::new();
+            let (mut blocks, mut votes) = (Vec::new(), Vec::new());
+            {
+                let reassembly = self.inner.fragments();
+                for want in wants {
+                    match want {
+                        Want::Slot(root, ..) => by_root.entry(root).or_default().push(want),
+                        Want::Votes(_) => votes.push(want),
+                        Want::Block(reference) => match reassembly.missing(&reference) {
+                            Some(missing) => parts.push((want, missing)),
+                            None => blocks.push(want),
+                        },
+                    }
+                }
+            }
+            // The slots of one root's window in one request; for a block held in part, the
+            // fragments it lacks; then the blocks, then the votes.
+            let mut messages: Vec<(NetworkMessage, MessageKind, Vec<Want>)> = Vec::new();
+            for (root, wants) in by_root {
+                for chunk in wants.chunks(net_sync::MAXIMUM_BLOCK_REQUEST) {
+                    let slots = chunk
+                        .iter()
+                        .filter_map(|want| match want {
+                            Want::Slot(_, author, round) => Some((*author, *round)),
+                            _ => None,
+                        })
+                        .collect();
+                    let message = NetworkMessage::RequestWindow(root, slots);
+                    messages.push((message, MessageKind::Request, chunk.to_vec()));
+                }
+            }
+            for (want, missing) in parts {
+                let message = NetworkMessage::RequestFragments(want.reference(), missing);
+                messages.push((message, MessageKind::Request, vec![want]));
+            }
+            for chunk in blocks.chunks(net_sync::MAXIMUM_BLOCK_REQUEST) {
+                let message =
+                    NetworkMessage::RequestBlocks(chunk.iter().map(Want::reference).collect());
+                messages.push((message, MessageKind::Request, chunk.to_vec()));
+            }
+            for chunk in votes.chunks(net_sync::MAXIMUM_BLOCK_REQUEST) {
+                let message =
+                    NetworkMessage::RequestVotes(chunk.iter().map(Want::reference).collect());
+                messages.push((message, MessageKind::RequestVotes, chunk.to_vec()));
+            }
+            for (message, kind, wants) in messages {
+                let Ok(permit) = sender.try_reserve() else {
+                    break;
+                };
+                self.metrics.observe_message_sent(kind, &message);
+                permit.send(message);
+                self.metrics.inc_block_sync_requests_sent(peer);
+                for want in wants {
+                    let entry = self.pulls.get_mut(&want).expect("requested");
+                    entry.tries += 1;
+                    entry.sent_at = now;
+                    entry.next_at = now
+                        + match &self.control {
+                            Some(control) => control.retry_after(entry.tries, pull.backoff_after),
+                            None => pull.retry_after(entry.tries),
+                        };
+                }
+            }
+        }
+    }
+
+    /// Send coded symbols, with coding: over the blocks held whole of the rounds `span - 1`
+    /// below each round of which `f + 1` other authors' blocks are newly held whole, and the
+    /// recent arrivals; or, after an idle wait, over the quorum round and the round above.
+    fn send_symbols(&mut self, quorum_round: RoundNumber, now: Duration) {
+        let Some(coding) = self.inner.sync.coding.clone() else {
+            return;
+        };
+        if let Some(mut loss) = self.inner.loss() {
+            loss.quorum(quorum_round);
+        }
+        let lowest = quorum_round.saturating_sub(coding.keep_rounds);
+        // The blocks noted and stored, by reference without repeats.
+        let mut held = self.inner.decoder().whole_between(lowest, quorum_round + 2);
+        held.extend(
+            (lowest..=quorum_round + 2)
+                .flat_map(|round| self.inner.block_reader.get_blocks_by_round(round)),
+        );
+        held.sort_by_key(|block| *block.reference());
+        held.dedup_by_key(|block| *block.reference());
+        for block in &held {
+            self.symbols.seen.entry(*block.reference()).or_insert(now);
+        }
+        self.symbols
+            .seen
+            .retain(|reference, _| reference.round >= lowest);
+        self.symbols.triggered.retain(|(round, _)| *round >= lowest);
+        let committee = &self.inner.committee;
+        let validity = committee.validity_threshold(self.inner.quorum_threshold);
+        let mut by_round: BTreeMap<RoundNumber, BTreeSet<Authority>> = BTreeMap::new();
+        for block in &held {
+            if block.author() != self.id {
+                by_round
+                    .entry(block.round())
+                    .or_default()
+                    .insert(block.author());
+            }
+        }
+        use crate::config::CodingTrigger;
+        // The batches due: (round, on building it, highest round covered, lowest).
+        let mut batches: Vec<(RoundNumber, bool, RoundNumber, RoundNumber)> = Vec::new();
+        if matches!(coding.trigger, CodingTrigger::Build | CodingTrigger::Hybrid)
+            && let Some(own) = self.inner.block_reader.last_own_block_ref()
+            && own.round > coding.span
+            && !self.symbols.triggered.contains(&(own.round, true))
+        {
+            batches.push((own.round, true, own.round - 1, own.round - coding.span));
+        }
+        if coding.trigger != CodingTrigger::Build {
+            for (round, authors) in &by_round {
+                let stake: u64 = authors
+                    .iter()
+                    .map(|a| committee.get_stake(*a).unwrap_or(0))
+                    .sum();
+                if *round >= coding.span
+                    && stake >= validity
+                    && !self.symbols.triggered.contains(&(*round, false))
+                {
+                    let (high, low) = match coding.trigger {
+                        CodingTrigger::Held => (*round, *round + 1 - coding.span),
+                        CodingTrigger::HeldBelow => (*round - 1, *round - coding.span),
+                        _ => (*round, *round),
+                    };
+                    batches.push((*round, false, high, low));
+                }
+            }
+        }
+        if !batches.is_empty() {
+            self.symbols.idle_wait = None;
+            for (round, build, high, low) in batches {
+                self.symbols.triggered.insert((round, build));
+                self.send_batch(&coding, &held, high, low, lowest, u64::from(build), now);
+            }
+            return;
+        }
+        let wait = self
+            .symbols
+            .idle_wait
+            .unwrap_or(Duration::from_millis(coding.idle_ms));
+        if now >= self.symbols.last_sent + wait {
+            let top = quorum_round + 1;
+            self.send_batch(&coding, &held, top, quorum_round, lowest, 2, now);
+            self.symbols.last_sent = now;
+            self.symbols.idle_wait = Some((wait * 2).min(Duration::from_secs(2)));
+        }
+    }
+
+    /// One batch of symbols over the blocks of `held` from `full` to `top`, and those of older
+    /// rounds down to `lowest` first seen within `recent_ms`; `kind` tells apart the batches
+    /// over the same rounds sent at different triggers.
+    #[allow(clippy::too_many_arguments)]
+    fn send_batch(
+        &mut self,
+        coding: &crate::config::Coding,
+        held: &[Data<Block>],
+        top: RoundNumber,
+        full: RoundNumber,
+        lowest: RoundNumber,
+        kind: u64,
+        now: Duration,
+    ) {
+        // Older blocks first seen since the last batch, less `recent_ms`: each block held is
+        // covered at least once, however late it comes.
+        let since = self
+            .symbols
+            .last_sent
+            .min(now.saturating_sub(Duration::from_millis(coding.recent_ms)))
+            .saturating_sub(Duration::from_millis(coding.recent_ms));
+        let blocks: Vec<Data<Block>> = held
+            .iter()
+            .filter(|block| {
+                let round = block.round();
+                (full..=top).contains(&round)
+                    || (round >= lowest
+                        && round < full
+                        && self
+                            .symbols
+                            .seen
+                            .get(block.reference())
+                            .is_some_and(|seen| *seen >= since))
+            })
+            .cloned()
+            .collect();
+        let Some(bottom) = blocks.iter().map(|block| block.round()).min() else {
+            return;
+        };
+        let n = self.inner.committee.len();
+        let (covered, slots, counts) = coding::cover(&blocks, top, bottom, n);
+        let fragments = coding::fragment_count(&covered);
+        let mut peers: Vec<Authority> = self
+            .senders
+            .keys()
+            .copied()
+            .filter(|peer| *peer != self.id)
+            .collect();
+        if peers.is_empty() {
+            return;
+        }
+        peers.sort();
+        // With adaptive coding, each receiver its share of what its report asks for; the
+        // offset is the same at every sender, so the shares add up.
+        let shares: Option<Vec<(Authority, u64)>> = self.inner.loss().map(|loss| {
+            let offset = top * 3 + kind;
+            let live = loss.live(now, self.id, n - 1);
+            peers
+                .iter()
+                .map(|peer| {
+                    let (p, m) = loss.plan_for(*peer);
+                    let position = (peer.index() + n - self.id.index() - 1) % n;
+                    let k =
+                        crate::sync::loss::share(p, m, fragments, position, n - 1, live, offset);
+                    (*peer, k)
+                })
+                .collect()
+        });
+        let count = match &shares {
+            Some(shares) => shares.iter().map(|(_, k)| k).sum(),
+            None => coding::poisson_q999(coding.loss * fragments as f64) + coding.margin,
+        };
+        if count == 0 {
+            return;
+        }
+        let batch = self.symbols.batches;
+        self.symbols.batches += 1;
+        let seeds = (0..count).map(|i| {
+            (self.id.index() as u64) << 48 ^ top << 20 ^ batch << 8 ^ i ^ 0x5eed_0000_0000_0000
+        });
+        let covered = Arc::new(covered);
+        let symbols = coding::encode(
+            &covered,
+            &slots,
+            &counts,
+            top,
+            seeds,
+            !coding.virtual_payload,
+        );
+        let mut by_peer: BTreeMap<Authority, Vec<coding::Symbol>> = BTreeMap::new();
+        match shares {
+            Some(shares) => {
+                let mut symbols = symbols.into_iter();
+                for (peer, k) in shares {
+                    by_peer
+                        .entry(peer)
+                        .or_default()
+                        .extend(symbols.by_ref().take(k as usize));
+                }
+            }
+            None => {
+                let start = *self.symbols.next_peer.get_or_insert(self.id.index());
+                let sent = symbols.len();
+                for (i, symbol) in symbols.into_iter().enumerate() {
+                    let peer = peers[(start + i) % peers.len()];
+                    by_peer.entry(peer).or_default().push(symbol);
+                }
+                self.symbols.next_peer = Some((start + sent) % peers.len());
+            }
+        }
+        by_peer.retain(|_, symbols| !symbols.is_empty());
+        for (peer, symbols) in by_peer {
+            let Some(sender) = self.senders.get(&peer) else {
+                continue;
+            };
+            let Ok(permit) = sender.try_reserve() else {
+                continue;
+            };
+            let message = NetworkMessage::Symbols(symbols, self.inner.stamp());
+            self.metrics
+                .observe_message_sent(MessageKind::Symbol, &message);
+            permit.send(message);
+        }
+        self.symbols.last_sent = now;
     }
 
     async fn sync_strategy(&mut self) {
@@ -303,6 +1092,8 @@ impl<C: Ctx, D: DagConsensus + Send + 'static> BlockFetcherWorker<C, D> {
                 break;
             };
             let message = NetworkMessage::RequestBlocks(chunks.to_vec());
+            self.metrics
+                .observe_message_sent(MessageKind::Request, &message);
             permit.send(message);
 
             self.metrics.inc_block_sync_requests_sent(peer);

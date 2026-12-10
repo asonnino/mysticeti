@@ -11,7 +11,7 @@ use consensus::committer::Committer;
 use dag::{
     authority::Authority,
     block::transaction::Transaction,
-    consensus::CommittedSubDag,
+    consensus::{CommittedSubDag, Linearizer},
     context::Ctx,
     core::{
         Core,
@@ -79,6 +79,7 @@ impl Replica {
             StorageKind::Wal(path) => Storage::open(authority, &path, metrics.clone(), &committee)
                 .wrap_err("Failed to open replica storage")?,
             StorageKind::Ephemeral => Storage::ephemeral(authority, metrics.clone(), &committee),
+            StorageKind::Memory => Storage::in_memory(authority, metrics.clone(), &committee),
         };
 
         // Crypto: disabled if the caller asked for it (simulator mode) or if the chosen protocol
@@ -96,23 +97,51 @@ impl Replica {
             CryptoEngine::enabled(private_config.keypair)
         };
 
-        // Network: user-provided, or bind TCP.
+        // Network: user-provided, or bind TCP (and UDP, when configured).
         let network = match network_override {
             Some(network) => network,
             None => {
+                if parameters
+                    .dag
+                    .sync
+                    .coding
+                    .as_ref()
+                    .is_some_and(|coding| coding.virtual_payload)
+                {
+                    return Err(eyre!("coding.virtual_payload works only in the simulator"));
+                }
                 let mut binding_address = public_config
                     .network_address(authority)
                     .ok_or_else(|| eyre!("No network address for authority {authority}"))?;
                 binding_address.set_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
                 let addresses: Vec<SocketAddr> = public_config.all_network_addresses().collect();
-                Network::load(&addresses, authority, binding_address, metrics.clone()).await
+                Network::load(
+                    &addresses,
+                    authority,
+                    binding_address,
+                    metrics.clone(),
+                    parameters.dag.udp.clone(),
+                )
+                .await
             }
         };
 
         // DAG and consensus machinery.
         let (block_handler, transaction_sender) = RealBlockHandler::<C>::new(metrics.clone());
-        let commit_handler =
-            CommitHandler::new(block_handler.transaction_time.clone(), metrics.clone());
+        let mut linearizer = Linearizer::new();
+        if let dag::config::Design::Kpartial { depth, output, .. } = parameters.dag.design {
+            linearizer.set_kpartial(
+                depth,
+                output.unwrap_or(depth),
+                committee.validity_threshold(protocol.quorum_threshold),
+                committee.clone(),
+            );
+        }
+        let commit_handler = CommitHandler::new(
+            block_handler.transaction_time.clone(),
+            metrics.clone(),
+            linearizer,
+        );
 
         let round_timeout = parameters
             .dag
@@ -120,8 +149,12 @@ impl Replica {
             .unwrap_or_else(|| protocol.default_round_timeout());
         let enable_synchronizer = parameters.dag.enable_synchronizer;
         let fsync = parameters.dag.fsync;
-        let committer = Committer::new(committee.clone(), storage.block_reader().clone(), protocol);
-        let core = Core::open(
+        let mut committer =
+            Committer::new(committee.clone(), storage.block_reader().clone(), protocol);
+        if let dag::config::Design::Kpartial { depth, .. } = parameters.dag.design {
+            committer = committer.with_kpartial(depth);
+        }
+        let mut core = Core::open(
             block_handler,
             authority,
             committee,
@@ -132,11 +165,13 @@ impl Replica {
             committer,
             crypto,
         );
+        core.configure(&parameters.dag);
         let network_synchronizer = NetworkSyncer::start(
             network,
             core,
             round_timeout,
             enable_synchronizer,
+            parameters.dag.sync.clone(),
             commit_handler,
             metrics.clone(),
             commit_consumer,

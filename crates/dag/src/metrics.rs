@@ -9,7 +9,11 @@ mod precise;
 mod snapshot;
 mod timers;
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use ::prometheus::Registry;
 use tabled::{Table, Tabled};
@@ -19,7 +23,8 @@ pub use self::aggregate::SnapshotAggregate;
 pub use self::names::{
     BENCHMARK_DURATION, BLOCK_LATENCY_S, BLOCK_LATENCY_SQUARED_S, BLOCK_SYNC_REQUESTS_SENT,
     BlockKind, COMMITTED_LEADERS_TOTAL, LABEL_AUTHORITY, LATENCY_S, LATENCY_SQUARED_S,
-    LEADER_TIMEOUT_TOTAL, SyncRequestFulfilled,
+    LEADER_TIMEOUT_TOTAL, MESSAGE_BYTES_SENT_TOTAL, MESSAGES_SENT_TOTAL, MessageKind,
+    SyncRequestFulfilled,
 };
 pub use self::snapshot::MetricsSnapshot;
 pub use self::timers::{OwnedUtilizationTimer, UtilizationTimer};
@@ -30,12 +35,16 @@ use self::{
 use crate::{
     authority::Authority,
     consensus::{DirectCommitPath, IndirectCommitPath, LeaderStatus},
+    events::{Event, EventSink},
+    sync::network::NetworkMessage,
 };
 
 pub struct Metrics {
     coarse: CoarseMetrics,
     precise: PreciseMetrics,
     registry: Registry,
+    /// Receives the node's events when set; see [`Metrics::set_event_sink`].
+    events: OnceLock<Arc<dyn EventSink>>,
 }
 
 impl Metrics {
@@ -54,6 +63,7 @@ impl Metrics {
             coarse,
             precise,
             registry: registry.clone(),
+            events: OnceLock::new(),
         })
     }
 
@@ -76,13 +86,61 @@ impl Metrics {
             coarse,
             precise,
             registry,
+            events: OnceLock::new(),
         })
     }
 }
 
 impl Metrics {
+    /// Send this node's events to `sink` from now on. Only the first sink set is kept.
+    pub fn set_event_sink(&self, sink: Arc<dyn EventSink>) {
+        let _ = self.events.set(sink);
+    }
+
+    /// Record the event `make` builds, if a sink is set; `make` is not called otherwise.
+    pub fn record_event(&self, make: impl FnOnce() -> Event) {
+        if let Some(sink) = self.events.get() {
+            sink.record(make());
+        }
+    }
+
+    /// Count `message`, sent for `kind`, and its bytes: its encoding and a 4 B length frame.
+    pub fn observe_message_sent(&self, kind: MessageKind, message: &NetworkMessage) {
+        let index = kind as usize;
+        // Symbols by their wire size: a virtual payload is not computed to be counted.
+        let bytes = match message {
+            NetworkMessage::Symbols(symbols, _) => {
+                symbols.iter().map(|s| s.wire_bytes() as u64).sum::<u64>() + 16
+            }
+            _ => bincode::serialized_size(message).unwrap_or(0),
+        } + 4;
+        self.coarse.messages_sent[index].inc();
+        self.coarse.message_bytes_sent[index].inc_by(bytes);
+    }
+
     pub fn inc_leader_timeout(&self) {
         self.coarse.leader_timeout_total.inc();
+    }
+
+    /// One own block excluded, with `transactions` proposed again.
+    pub fn inc_excluded(&self, transactions: u64) {
+        self.coarse.excluded_blocks_total.inc();
+        self.coarse
+            .reproposed_transactions_total
+            .inc_by(transactions);
+    }
+
+    /// `count` fragments decoded from coded symbols.
+    pub fn inc_decoded_fragments(&self, count: u64) {
+        self.coarse.decoded_fragments_total.inc_by(count);
+    }
+
+    /// One UDP packet `event`: `sent`, `received`, `dropped` or `failed`.
+    pub fn inc_udp_packets(&self, event: &str) {
+        self.coarse
+            .udp_packets_total
+            .with_label_values(&[event])
+            .inc();
     }
 
     pub fn inc_core_lock_enqueued(&self) {

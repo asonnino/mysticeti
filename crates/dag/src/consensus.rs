@@ -1,12 +1,16 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::HashSet, fmt};
+use std::{
+    collections::{HashSet, VecDeque},
+    fmt,
+    sync::Arc,
+};
 
 use crate::{
     authority::Authority,
     block::{Block, BlockReference, RoundNumber},
-    committee::Stake,
+    committee::{Committee, Stake},
     data::Data,
     storage::BlockReader,
 };
@@ -68,7 +72,7 @@ pub enum IndirectCommitPath {
 /// The status of every leader output by the committers. While the core only cares about committed
 /// leaders, providing a richer status allows for easier debugging, testing, and composition with
 /// advanced commit strategies.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LeaderStatus {
     DirectCommit(Data<Block>, DirectCommitPath),
     IndirectCommit(Data<Block>, IndirectCommitPath),
@@ -194,11 +198,80 @@ pub struct Linearizer {
     /// Keep track of all committed blocks to avoid committing the same block
     /// twice.
     pub committed: HashSet<BlockReference>,
+    /// Under the K-partial designs, what a committed leader outputs (`OutIn`).
+    kpartial: Option<KpartialOutput>,
+    /// Committed leaders waiting, in order, until their available sub-DAG is fetched down to
+    /// the rounds they output.
+    waiting: VecDeque<Data<Block>>,
+}
+
+/// A committed leader outputs the blocks of its available sub-DAG (windows to `depth`) at most
+/// `output` rounds below it, by round, author and digest, less the blocks output before.
+struct KpartialOutput {
+    depth: u64,
+    output: u64,
+    validity: Stake,
+    committee: Arc<Committee>,
 }
 
 impl Linearizer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Output by the K-partial rule: windows to `depth`, output to `output` rounds below each
+    /// leader, an anchor point reached by `validity` authors.
+    pub fn set_kpartial(
+        &mut self,
+        depth: u64,
+        output: u64,
+        validity: Stake,
+        committee: Arc<Committee>,
+    ) {
+        self.kpartial = Some(KpartialOutput {
+            depth,
+            output,
+            validity,
+            committee,
+        });
+    }
+
+    /// The output of the committed leaders of `waiting`, in order, while each one's available
+    /// sub-DAG is fetched down to its output's lowest round; the others keep waiting.
+    fn output_kpartial(&mut self, block_reader: &BlockReader) -> Vec<CommittedSubDag> {
+        let kpartial = self.kpartial.as_ref().expect("K-partial");
+        let mut out = Vec::new();
+        while let Some(leader) = self.waiting.front() {
+            // No later leader outputs a block more than D rounds below this one.
+            let lowest = leader.round().saturating_sub(kpartial.output);
+            let Some(available) = crate::kpartial::available(
+                block_reader,
+                &kpartial.committee,
+                leader,
+                lowest,
+                kpartial.depth,
+                kpartial.validity,
+            ) else {
+                break;
+            };
+            let leader = self.waiting.pop_front().expect("front");
+            let mut blocks: Vec<BlockReference> = available
+                .into_iter()
+                .filter(|reference| self.committed.insert(*reference))
+                .collect();
+            blocks.sort();
+            let blocks = blocks
+                .into_iter()
+                .map(|r| {
+                    block_reader
+                        .get_block(r)
+                        .expect("the available sub-DAG is held")
+                })
+                .collect();
+            out.push(CommittedSubDag::new(*leader.reference(), blocks));
+            self.committed.retain(|r| r.round >= lowest);
+        }
+        out
     }
 
     /// Collect the sub-dag from a specific anchor excluding any duplicates or
@@ -233,6 +306,10 @@ impl Linearizer {
         block_reader: &BlockReader,
         committed_leaders: Vec<Data<Block>>,
     ) -> Vec<CommittedSubDag> {
+        if self.kpartial.is_some() {
+            self.waiting.extend(committed_leaders);
+            return self.output_kpartial(block_reader);
+        }
         let mut committed = vec![];
         for leader_block in committed_leaders {
             let mut sub_dag = self.collect_sub_dag(block_reader, leader_block);
