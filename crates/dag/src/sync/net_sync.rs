@@ -79,6 +79,8 @@ pub struct NetworkSyncerInner<C: Ctx, D: DagConsensus> {
     /// The blocks held whole in recent rounds, and, when the sync parameters configure coding,
     /// the coded symbols received.
     pub(crate) decoder: std::sync::Mutex<Decoder>,
+    /// Whether the decoder keeps blocks and symbols ([`Self::decodes`]).
+    decodes: bool,
     /// With adaptive coding, the loss estimate and the peers' reports.
     pub(crate) loss: Option<std::sync::Mutex<Loss>>,
     stop: mpsc::Sender<()>,
@@ -120,6 +122,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
         // Occupy the only available permit, so that all
         // other calls to send() will block.
         stop_sender.try_send(()).unwrap();
+        let sync_pull = sync.pull.is_some();
         let inner = Arc::new(NetworkSyncerInner {
             authority: authority_index,
             notify,
@@ -152,6 +155,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
             sync,
             fragments: Default::default(),
             decoder: std::sync::Mutex::new(Decoder::new(committee_size)),
+            decodes: enable_synchronizer && sync_pull,
             stop: stop_sender.clone(),
         });
         let block_fetcher = Arc::new(BlockFetcher::start(
@@ -372,7 +376,9 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                     {
                         inner.record_held(&block, HeldVia::Block, peer, &metrics);
                     }
-                    inner.decoder().note_whole(&block);
+                    if inner.decodes() {
+                        inner.decoder().note_whole(&block);
+                    }
                     inner.syncer.add_blocks(vec![block]).await;
                     // A block held now may let symbols that cover it decode others.
                     inner.decode_and_take(&metrics).await;
@@ -400,7 +406,7 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncer<C, D> {
                 }
                 NetworkMessage::Symbols(symbols, sent_at) => {
                     inner.heard(peer, sent_at, None);
-                    if inner.sync.coding.is_none() {
+                    if inner.sync.coding.is_none() || !inner.decodes() {
                         continue;
                     }
                     {
@@ -513,6 +519,11 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncerInner<C, D> {
         self.fragments.lock().expect("reassembly poisoned")
     }
 
+    /// Whether the decoder keeps blocks and symbols: only with the pull running, which prunes it.
+    pub(crate) fn decodes(&self) -> bool {
+        self.decodes
+    }
+
     pub(crate) fn decoder(&self) -> std::sync::MutexGuard<'_, Decoder> {
         self.decoder.lock().expect("decoder poisoned")
     }
@@ -604,7 +615,9 @@ impl<C: Ctx, D: DagConsensus> NetworkSyncerInner<C, D> {
                         HeldVia::Fragments
                     };
                     self.record_held(block, via, *from, metrics);
-                    decoder.note_whole(block);
+                    if self.decodes() {
+                        decoder.note_whole(block);
+                    }
                 }
             }
             let complete: Vec<_> = complete.into_iter().map(|(block, _)| block).collect();

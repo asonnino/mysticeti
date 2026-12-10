@@ -39,6 +39,14 @@ pub struct Fragment {
 }
 
 /// The fragments of a block of `len` serialized bytes.
+/// The most fragments a block may have (about 5.4 MB).
+pub const MAX_FRAGMENTS: u16 = 4096;
+
+/// The most blocks held in part, and the most bytes they hold: past either, the blocks held in
+/// part of the lowest rounds are dropped, so that no peer can grow a node's memory without bound.
+const MAX_PARTIALS: usize = 1024;
+const MAX_PARTIAL_BYTES: usize = 256 << 20;
+
 pub fn count(len: usize) -> u16 {
     len.div_ceil(FRAGMENT_BYTES).max(1) as u16
 }
@@ -99,6 +107,8 @@ pub enum Inserted {
 #[derive(Default)]
 pub struct Reassembly {
     partials: HashMap<BlockReference, Partial>,
+    /// The bytes of the fragments held in `partials`.
+    bytes: usize,
 }
 
 impl Reassembly {
@@ -112,11 +122,17 @@ impl Reassembly {
             bytes,
         } = fragment;
         if count == 0
+            || count > MAX_FRAGMENTS
             || count != self::count(len as usize)
             || index >= count
             || bytes.len() != fragment_len(len, index)
         {
-            self.partials.remove(&reference);
+            self.remove(&reference);
+            return Inserted::Rejected;
+        }
+        let new = !self.partials.contains_key(&reference);
+        if !self.make_room(&reference, new, bytes.len()) {
+            self.remove(&reference);
             return Inserted::Rejected;
         }
         let partial = self.partials.entry(reference).or_insert_with(|| Partial {
@@ -126,19 +142,20 @@ impl Reassembly {
             from,
         });
         if partial.parts.len() != count as usize || partial.len != len {
-            self.partials.remove(&reference);
+            self.remove(&reference);
             return Inserted::Rejected;
         }
         partial.from = from;
         let slot = &mut partial.parts[index as usize];
         if slot.is_none() {
+            self.bytes += bytes.len();
             *slot = Some(bytes);
             partial.held += 1;
         }
         if partial.held < partial.parts.len() {
             return Inserted::Partial;
         }
-        let partial = self.partials.remove(&reference).expect("present");
+        let partial = self.take(&reference).expect("present");
         let mut joined = Vec::new();
         for part in partial.parts {
             joined.extend_from_slice(&part.expect("complete"));
@@ -149,9 +166,43 @@ impl Reassembly {
         }
     }
 
+    /// Drop the other blocks held in part of the lowest rounds until `bytes` more of `reference`
+    /// fit (and the block itself, if `new`); false if that would drop only blocks above it.
+    fn make_room(&mut self, reference: &BlockReference, new: bool, bytes: usize) -> bool {
+        while (new && self.partials.len() >= MAX_PARTIALS) || self.bytes + bytes > MAX_PARTIAL_BYTES
+        {
+            let Some(lowest) = self
+                .partials
+                .keys()
+                .filter(|other| *other != reference)
+                .min_by_key(|r| (r.round, r.authority, r.digest))
+                .copied()
+            else {
+                return false;
+            };
+            if lowest.round > reference.round {
+                return false;
+            }
+            self.remove(&lowest);
+        }
+        true
+    }
+
+    /// Remove and return the block held in part of `reference`.
+    fn take(&mut self, reference: &BlockReference) -> Option<Partial> {
+        let partial = self.partials.remove(reference)?;
+        self.bytes -= partial
+            .parts
+            .iter()
+            .flatten()
+            .map(|b| b.len())
+            .sum::<usize>();
+        Some(partial)
+    }
+
     /// Forget `reference`: its block arrived whole.
     pub fn remove(&mut self, reference: &BlockReference) {
-        self.partials.remove(reference);
+        self.take(reference);
     }
 
     /// The fragments of `reference` not held, if it is held in part.
@@ -184,8 +235,15 @@ impl Reassembly {
 
     /// Drop the blocks held in part below `round`.
     pub fn prune_below(&mut self, round: RoundNumber) {
-        self.partials
-            .retain(|reference, _| reference.round >= round);
+        let below: Vec<_> = self
+            .partials
+            .keys()
+            .filter(|reference| reference.round < round)
+            .copied()
+            .collect();
+        for reference in below {
+            self.remove(&reference);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -250,6 +308,46 @@ mod tests {
             Inserted::Rejected
         ));
         assert!(reassembly.is_empty());
+    }
+
+    #[test]
+    fn a_peer_naming_many_blocks_cannot_grow_the_reassembly_without_bound() {
+        // First fragments of blocks of as many fragments as allowed, at rising rounds.
+        let len = MAX_FRAGMENTS as u32 * FRAGMENT_BYTES as u32;
+        let fragment = |round: u64, index: u16| Fragment {
+            reference: BlockReference::new_test(1, round),
+            index,
+            count: MAX_FRAGMENTS,
+            len,
+            bytes: Bytes::from(vec![1u8; FRAGMENT_BYTES]),
+        };
+        let mut reassembly = Reassembly::default();
+        for round in 1..=(2 * MAX_PARTIALS as u64) {
+            for index in 0..4 {
+                reassembly.insert(fragment(round, index), Authority::new(2));
+            }
+        }
+        assert_eq!(reassembly.partials.len(), MAX_PARTIALS);
+        assert!(reassembly.bytes <= MAX_PARTIAL_BYTES);
+        // The lowest rounds were dropped, and a block below all held does not displace them.
+        let lowest = reassembly.partials.keys().map(|r| r.round).min().unwrap();
+        assert_eq!(lowest, MAX_PARTIALS as u64 + 1);
+        assert!(matches!(
+            reassembly.insert(fragment(1, 0), Authority::new(2)),
+            Inserted::Rejected
+        ));
+        // One block filled toward its whole length stays within the bytes held.
+        for index in 4..MAX_FRAGMENTS {
+            reassembly.insert(fragment(3 * MAX_PARTIALS as u64, index), Authority::new(2));
+        }
+        assert!(reassembly.bytes <= MAX_PARTIAL_BYTES);
+        let held: usize = reassembly
+            .partials
+            .values()
+            .flat_map(|p| p.parts.iter().flatten())
+            .map(|b| b.len())
+            .sum();
+        assert_eq!(held, reassembly.bytes);
     }
 
     #[test]

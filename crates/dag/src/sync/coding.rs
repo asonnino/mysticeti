@@ -37,9 +37,6 @@ pub type Slot = (Authority, RoundNumber);
 /// seed, and the lengths of the slots, the counts and the payload (8 B each).
 pub const SYMBOL_HEADER: usize = 40;
 
-/// The most fragments a symbol may say a block has.
-const MAX_FRAGMENTS: u64 = 4096;
-
 /// Most symbols a decoder keeps.
 const MAX_SYMBOLS: usize = 4096;
 
@@ -254,7 +251,7 @@ fn unpack_counts(packed: &[u8], len: usize) -> Option<Vec<u16>> {
         .collect();
     counts
         .iter()
-        .all(|&c| c as u64 <= MAX_FRAGMENTS)
+        .all(|&c| c <= fragments::MAX_FRAGMENTS)
         .then_some(counts)
 }
 
