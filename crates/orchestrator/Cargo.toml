@@ -17,7 +17,7 @@ eyre = { workspace = true }
 futures = { workspace = true }
 dag.workspace = true
 replica.workspace = true
-prometheus-http-query = { version = "0.9", default-features = false, features = [
+prometheus-http-query = { version = "0.10", default-features = false, features = [
   "rustls-tls",
 ] }
 rand = { workspace = true }
