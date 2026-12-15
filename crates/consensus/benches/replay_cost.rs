@@ -73,7 +73,14 @@ fn build_starved_dag(
 fn bench_update(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("replay_update");
     group.sample_size(10);
-    for (n, interval, max_period) in [(10, 32, 8), (50, 32, 8), (100, 32, 8), (100, 100, 16)] {
+    for (n, interval, max_period) in [
+        (10, 32, 8),
+        (50, 32, 8),
+        (100, 32, 8),
+        (100, 100, 16),
+        (50, 128, 64),
+        (50, 512, 64),
+    ] {
         for starved in [false, true] {
             let members = committee(n);
             let mut storage = Storage::new_for_test(&members);
