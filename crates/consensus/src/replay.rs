@@ -8,18 +8,22 @@
 //! restricted to the last `interval` rounds — agreed data at every honest
 //! validator, whether or not the output has reached it. Each candidate period
 //! reinterprets the window (`wl'(r) = w_async` iff `r % p' == 0`) and is scored
-//! by the expected delay from a round to the output of its blocks; the
-//! committer adopts the argmin with hysteresis for the next interval. The
-//! score only ranks periods: the committer forces period 1 on a stalled output.
+//! by the exact expected delay from a round to the output of its blocks, over
+//! independent coins ([`expected_delay`]); the committer adopts the argmin with
+//! hysteresis for the next interval. The score only ranks periods: the
+//! committer forces period 1 on a stalled output.
 //!
 //! Purity is load-bearing: everything here is a function of the collected
-//! [`Window`] alone — no [`BlockReader`] access after collection — so all
-//! honest validators compute identical scores and period schedules. Two
-//! documented approximations, both deterministic and uniform across
-//! candidates: the indirect rule checks for a certificate anywhere in the
-//! window (the window is the real anchor's history) instead of within the
-//! replayed anchor's own history, and a skipping candidate contributes the
-//! window top as its commit round (deferring its rounds' output upward).
+//! [`Window`] alone — no [`BlockReader`] access after collection — and the
+//! arithmetic is integer fixed point, so all honest validators compute
+//! identical scores and period schedules. Three documented approximations,
+//! all deterministic and uniform across candidates: the indirect rule checks
+//! for a certificate anywhere in the window (the window is the real anchor's
+//! history) instead of within the replayed anchor's own history; a slot never
+//! committed in the window contributes the window top as its commit round
+//! (deferring its rounds' output upward); and un-probed sync slots succeed
+//! independently at the probes' rate. The window's top round holds only the
+//! anchor, so a slot decided at the top is never directly committed.
 //!
 //! The canary leader wait writes the sync rule's evidence into the DAG on
 //! async rounds, so only canaried rounds carry manufactured evidence. The
@@ -62,6 +66,7 @@ pub struct ReplayParams {
     pub direct_commit_quorum: u64,
     pub direct_skip_quorum: u64,
     pub certificate_quorum: u64,
+    pub anchor_link_size: u64,
     pub merged_certificates: bool,
     pub sync_wave_length: RoundNumber,
     pub async_wave_length: RoundNumber,
@@ -79,6 +84,7 @@ impl ReplayParams {
             direct_commit_quorum: protocol.direct_commit_quorum,
             direct_skip_quorum: protocol.direct_skip_quorum,
             certificate_quorum: protocol.certificate_quorum,
+            anchor_link_size: protocol.anchor_link_size,
             merged_certificates: protocol.merged_certificates,
             sync_wave_length: schedule.sync_wave_length,
             async_wave_length: schedule.async_wave_length,
@@ -168,127 +174,326 @@ impl Window {
     }
 }
 
-/// Scaled expected rounds: all values carry a factor `n` (the committee size)
-/// so async averages keep sub-round precision; the truncating division of an
-/// async slot's candidate sum is deterministic, which is all agreement needs.
+/// Fixed-point expected rounds: one round (and probability one) is [`ONE`].
 type Scaled = u128;
 
-/// Replay the window under `period` and return the total expected output
-/// delay (comparable across candidates: same rounds, same scale).
-pub fn replay(window: &Window, params: &ReplayParams, period: NonZeroU64) -> Scaled {
-    let n = params.committee.len() as u128;
-    let scale = |round: RoundNumber| round as u128 * n;
-    let top_scaled = scale(window.top);
-    let span = (window.top - window.floor + 1) as usize;
-    let probes = probe_rate(window, params, period)
-        .map(|(succeeded, total)| (succeeded, total - succeeded, total));
+/// The fixed-point unit; `2^63` keeps every product of two values in `u128`.
+const ONE: Scaled = 1 << 63;
 
-    // Pass 1, top-down: expected decision and commit rounds per slot.
-    let mut decisions: Vec<Scaled> = vec![top_scaled; span];
-    let mut commits: Vec<Scaled> = vec![top_scaled; span];
-    for round in (window.floor..=window.top).rev() {
-        let index = (round - window.floor) as usize;
-        let is_async = round.is_multiple_of(period.get());
-        let wave_length = if is_async {
-            params.async_wave_length
-        } else {
-            params.sync_wave_length
-        };
-        let decision_round = round + wave_length - 1;
-        if decision_round > window.top {
-            // Decided at the window top: identical penalty for every candidate.
-            continue;
-        }
-        let voting_round = if params.merged_certificates {
-            decision_round
-        } else {
-            decision_round - 1
-        };
-
-        if !is_async
-            && !params.is_canaried(round)
-            && let Some((succeeded, failed, total)) = probes
-        {
-            // Un-probed sync slot: only canaried rounds carry manufactured
-            // evidence, so extrapolate from the probes — commit at the
-            // decision round with the probes' success rate, otherwise read
-            // as a direct skip (decided at the voting round, output
-            // deferred upward).
-            decisions[index] =
-                (succeeded * scale(decision_round) + failed * scale(voting_round)) / total;
-            commits[index] = (succeeded * scale(decision_round) + failed * top_scaled) / total;
-            continue;
-        }
-
-        // The replayed anchor: the earliest higher slot with commit mass.
-        let anchor = (round + wave_length..=window.top)
-            .map(|anchor_round| (anchor_round - window.floor) as usize)
-            .find(|&anchor_index| commits[anchor_index] < top_scaled)
-            .map(|anchor_index| (decisions[anchor_index], commits[anchor_index]))
-            .unwrap_or((top_scaled, top_scaled));
-
-        let candidates: Vec<Authority> = if is_async {
-            params.committee.authorities().collect()
-        } else {
-            // Known leader, offset 0: the round-robin schedule.
-            vec![Authority::new(round % params.committee.len() as u64)]
-        };
-        let mut decision_sum: Scaled = 0;
-        let mut commit_sum: Scaled = 0;
-        let divisor = candidates.len() as u128;
-        for author in candidates {
-            let (decision, commit) = replay_slot(
-                window,
-                params,
-                author,
-                round,
-                voting_round,
-                decision_round,
-                anchor,
-                top_scaled,
-            );
-            decision_sum += decision;
-            commit_sum += commit;
-        }
-        decisions[index] = decision_sum / divisor;
-        commits[index] = commit_sum / divisor;
-    }
-
-    // Pass 2, top-down: a round is output at the first commit at or above it.
-    let mut output_at = vec![top_scaled; span];
-    let mut running = top_scaled;
-    for index in (0..span).rev() {
-        running = running.min(commits[index]);
-        output_at[index] = running;
-    }
-
-    // Pass 3, bottom-up: output waits for every lower slot's decision.
-    let mut score: Scaled = 0;
-    let mut gate: Scaled = 0;
-    for (index, round) in (window.floor..=window.top).enumerate() {
-        score += output_at[index].max(gate) - scale(round);
-        gate = gate.max(decisions[index]);
-    }
-    score
+/// Fixed-point product, truncating.
+fn mul(left: Scaled, right: Scaled) -> Scaled {
+    (left * right) >> 63
 }
 
-/// Replay one candidate leader of one slot: direct commit, direct skip, or
-/// indirect by the anchor. Returns scaled `(decision, commit)` rounds; a slot
-/// that never commits contributes the window top (its rounds defer upward).
-#[allow(clippy::too_many_arguments)]
-fn replay_slot(
+/// How one candidate leader of a slot resolves on the window's evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Resolution {
+    /// Direct commit: decided and committed at the decision round.
+    Commit,
+    /// Direct skip: decided at the skip round, never committed.
+    Skip,
+    /// Undecided, indirect threshold present: decided and committed with its anchor.
+    CertifiedUndecided,
+    /// Undecided, threshold absent: decided with its anchor, never committed.
+    Undecided,
+}
+
+const RESOLUTIONS: [Resolution; 4] = [
+    Resolution::Commit,
+    Resolution::Skip,
+    Resolution::CertifiedUndecided,
+    Resolution::Undecided,
+];
+
+/// One slot of the window under a candidate period: the law of its resolution.
+#[derive(Debug, PartialEq, Eq)]
+enum Slot {
+    /// Decided above the window top: identical for every candidate.
+    Clipped,
+    Open {
+        wave_length: RoundNumber,
+        decision_round: RoundNumber,
+        skip_round: RoundNumber,
+        /// Fixed-point probability of each resolution; zero weights dropped.
+        outcomes: Vec<(Resolution, Scaled)>,
+    },
+}
+
+/// The law of `counts` (indexed as [`RESOLUTIONS`]) out of `total`.
+fn resolution_law(counts: [u128; 4], total: u128) -> Vec<(Resolution, Scaled)> {
+    RESOLUTIONS
+        .into_iter()
+        .zip(counts)
+        .filter(|(_, count)| *count > 0)
+        .map(|(resolution, count)| (resolution, count * ONE / total))
+        .collect()
+}
+
+/// Replay the window under `period` and return the expected total output
+/// delay, in [`ONE`] units (comparable across candidates: same rounds).
+pub fn replay(window: &Window, params: &ReplayParams, period: NonZeroU64) -> Scaled {
+    expected_delay(
+        &classify_slots(window, params, period),
+        window.floor,
+        window.top,
+    )
+}
+
+/// Classify every slot of the window under `period`, floor to top.
+fn classify_slots(window: &Window, params: &ReplayParams, period: NonZeroU64) -> Vec<Slot> {
+    let probes = probe_rate(window, params, period);
+    (window.floor..=window.top)
+        .map(|round| {
+            let is_async = round.is_multiple_of(period.get());
+            let wave_length = if is_async {
+                params.async_wave_length
+            } else {
+                params.sync_wave_length
+            };
+            let decision_round = round + wave_length - 1;
+            if decision_round > window.top {
+                return Slot::Clipped;
+            }
+            let voting_round = if params.merged_certificates {
+                decision_round
+            } else {
+                decision_round - 1
+            };
+
+            let outcomes = if !is_async
+                && !params.is_canaried(round)
+                && let Some((succeeded, total)) = probes
+            {
+                // Un-probed sync slot: only canaried rounds carry manufactured
+                // evidence, so extrapolate from the probes — commit at the
+                // decision round with the probes' success rate, otherwise a
+                // direct skip.
+                resolution_law([succeeded, total - succeeded, 0, 0], total)
+            } else {
+                let candidates: Vec<Authority> = if is_async {
+                    params.committee.authorities().collect()
+                } else {
+                    // Known leader, offset 0: the round-robin schedule.
+                    vec![Authority::new(round % params.committee.len() as u64)]
+                };
+                let total = candidates.len() as u128;
+                let mut counts = [0; 4];
+                for author in candidates {
+                    let resolution = classify_candidate(
+                        window,
+                        params,
+                        author,
+                        round,
+                        voting_round,
+                        decision_round,
+                    );
+                    counts[resolution as usize] += 1;
+                }
+                resolution_law(counts, total)
+            };
+            Slot::Open {
+                wave_length,
+                decision_round,
+                skip_round: voting_round,
+                outcomes,
+            }
+        })
+        .collect()
+}
+
+/// Look-ahead categories, two bits per round: where the anchor found from
+/// that round decides relative to the threshold, or that there is none.
+const BELOW: u32 = 0;
+const AT_OR_ABOVE: u32 = 1;
+const ABSENT: u32 = 2;
+
+/// A resolution as the expectation reads it, top-down.
+#[derive(Clone, Copy)]
+enum Event {
+    /// Decided at `decision`, and directly committed there iff `commits`.
+    Direct {
+        decision: RoundNumber,
+        commits: bool,
+    },
+    /// Decided with the anchor found `wave_length` rounds up; committed with it iff `certified`.
+    Indirect {
+        wave_length: RoundNumber,
+        certified: bool,
+    },
+}
+
+impl Event {
+    /// Read at threshold `x` under look-ahead `categories`: the category from
+    /// this round, whether the slot decides below `x`, and whether it commits
+    /// directly below `x`.
+    fn step(self, categories: u32, x: RoundNumber) -> (u32, bool, bool) {
+        let next = categories & 3;
+        match self {
+            Event::Direct {
+                decision,
+                commits: true,
+            } => {
+                let below = decision < x;
+                (if below { BELOW } else { AT_OR_ABOVE }, below, below)
+            }
+            Event::Direct {
+                decision,
+                commits: false,
+            } => (next, decision < x, false),
+            Event::Indirect {
+                wave_length,
+                certified,
+            } => {
+                let anchor = (categories >> (2 * (wave_length - 1))) & 3;
+                let category = if certified && anchor != ABSENT {
+                    anchor
+                } else {
+                    next
+                };
+                (category, anchor == BELOW, false)
+            }
+        }
+    }
+}
+
+/// The law of a slot's events; a slot committed at the top anchors nothing.
+fn slot_events(slot: &Slot, top: RoundNumber) -> Vec<(Event, Scaled)> {
+    let Slot::Open {
+        wave_length,
+        decision_round,
+        skip_round,
+        outcomes,
+    } = slot
+    else {
+        let clipped = Event::Direct {
+            decision: top,
+            commits: false,
+        };
+        return vec![(clipped, ONE)];
+    };
+    outcomes
+        .iter()
+        .map(|&(resolution, probability)| {
+            let event = match resolution {
+                Resolution::Commit => Event::Direct {
+                    decision: *decision_round,
+                    commits: *decision_round < top,
+                },
+                Resolution::Skip => Event::Direct {
+                    decision: *skip_round,
+                    commits: false,
+                },
+                Resolution::CertifiedUndecided => Event::Indirect {
+                    wave_length: *wave_length,
+                    certified: true,
+                },
+                Resolution::Undecided => Event::Indirect {
+                    wave_length: *wave_length,
+                    certified: false,
+                },
+            };
+            (event, probability)
+        })
+        .collect()
+}
+
+/// The exact expected total delay `Σ_r E[max(C_r, G_r)] − r` over
+/// independent slot outcomes, where `C_r` is the first commit at or above `r`
+/// and `G_r` the last decision below it.
+///
+/// `E[max(C_r, G_r)] − r = Σ_{x = r+1..=top} (1 − P(C_r < x ∧ G_r < x))`. For
+/// each threshold `x`, a forward pass walks the slots top-down over a state of
+/// look-ahead anchor categories plus a flag "some slot at or above commits
+/// directly below `x`" (an indirect commit never precedes the direct commit it
+/// inherits); a backward pass gives the probability that every slot below
+/// decides below `x`. `O(R² · S)` for `R` rounds and `S` reachable states.
+fn expected_delay(slots: &[Slot], floor: RoundNumber, top: RoundNumber) -> Scaled {
+    let events: Vec<_> = slots.iter().map(|slot| slot_events(slot, top)).collect();
+    let lookahead = slots
+        .iter()
+        .filter_map(|slot| match slot {
+            Slot::Open { wave_length, .. } => Some(*wave_length as u32),
+            Slot::Clipped => None,
+        })
+        .max()
+        .unwrap_or(1);
+    let width = 2 * lookahead;
+    let mask = (1 << width) - 1;
+    let flag = 1 << width;
+    let start = (0..lookahead).fold(0, |categories, _| (categories << 2) | ABSENT);
+
+    let mut total: Scaled = 0;
+    let mut scratch: Vec<Option<Scaled>> = vec![None; 1 << (width + 1)];
+    let mut touched: Vec<u32> = Vec::new();
+    let mut below: Vec<Scaled> = vec![ONE; 1 << width];
+    let mut current: Vec<Scaled> = vec![0; 1 << width];
+    for x in floor + 1..=top {
+        // Forward: `laws[i]` is the law of the state once slots `i..` are read.
+        let mut laws: Vec<Vec<(u32, Scaled)>> = vec![Vec::new(); slots.len() + 1];
+        laws[slots.len()] = vec![(start, ONE)];
+        for index in (0..slots.len()).rev() {
+            for &(state, probability) in &laws[index + 1] {
+                let categories = state & mask;
+                for &(event, weight) in &events[index] {
+                    let (category, _, commits_below) = event.step(categories, x);
+                    let mut next = ((categories << 2) & mask) | category | (state & flag);
+                    if commits_below {
+                        next |= flag;
+                    }
+                    let entry = &mut scratch[next as usize];
+                    if entry.is_none() {
+                        touched.push(next);
+                    }
+                    *entry = Some(entry.unwrap_or(0) + mul(probability, weight));
+                }
+            }
+            laws[index] = touched
+                .drain(..)
+                .map(|state| (state, scratch[state as usize].take().expect("touched")))
+                .collect();
+        }
+
+        // Backward: `below[c]` is the probability that every slot under the
+        // current round decides below `x`, given look-ahead `c` there.
+        below.fill(ONE);
+        for (index, law) in laws.iter().enumerate().take(slots.len()) {
+            if index > 0 {
+                for &(state, _) in law {
+                    let categories = state & mask;
+                    current[categories as usize] = events[index - 1]
+                        .iter()
+                        .filter_map(|&(event, weight)| {
+                            let (category, decided_below, _) = event.step(categories, x);
+                            let shifted = ((categories << 2) & mask) | category;
+                            decided_below.then(|| mul(weight, below[shifted as usize]))
+                        })
+                        .sum();
+                }
+                std::mem::swap(&mut below, &mut current);
+            }
+            if floor + (index as RoundNumber) < x {
+                let output_below: Scaled = law
+                    .iter()
+                    .filter(|(state, _)| state & flag != 0)
+                    .map(|&(state, probability)| mul(probability, below[(state & mask) as usize]))
+                    .sum();
+                total += ONE - output_below;
+            }
+        }
+    }
+    total
+}
+
+/// Classify one candidate leader of one slot: direct commit, direct skip, or
+/// undecided (left to the anchor), with or without the indirect threshold.
+fn classify_candidate(
     window: &Window,
     params: &ReplayParams,
     author: Authority,
     round: RoundNumber,
     voting_round: RoundNumber,
     decision_round: RoundNumber,
-    anchor: (Scaled, Scaled),
-    top_scaled: Scaled,
-) -> (Scaled, Scaled) {
-    let n = params.committee.len() as u128;
-    let scale = |round: RoundNumber| round as u128 * n;
-
+) -> Resolution {
     // Deterministic representative among equivocating leader blocks (min
     // digest); a Byzantine window must never panic here.
     let leader_block = window
@@ -311,73 +516,57 @@ fn replay_slot(
         }
     }
     if blame_quorum {
-        return (scale(voting_round), top_scaled);
+        return Resolution::Skip;
     }
 
     let Some(leader_reference) = leader_reference else {
-        // No block and no blame quorum in the window: undecided, anchor rules.
-        return anchor;
+        // No block and no blame quorum in the window: undecided, and the
+        // anchor's commit is inherited.
+        return Resolution::CertifiedUndecided;
     };
 
-    // Direct commit evidence at the decision round.
-    if direct_commit_evidence(
-        window,
-        params,
-        &support,
-        leader_reference,
-        voting_round,
-        decision_round,
-    ) {
-        return (scale(decision_round), scale(decision_round));
-    }
-
-    // Indirect: the anchor decides; committed iff the window holds a
-    // certificate for this leader (the window is the real anchor's history).
-    let is_vote = |block: &Data<Block>| support.get(block.reference()) == Some(&leader_reference);
-    let certified = if params.merged_certificates {
-        let mut votes = StakeAggregator::new(params.certificate_quorum);
-        window
-            .blocks_at(decision_round)
-            .iter()
-            .any(|block| is_vote(block) && votes.add(block.author(), &params.committee))
-    } else {
-        window.blocks_at(decision_round).iter().any(|block| {
-            let mut votes = StakeAggregator::new(params.certificate_quorum);
-            block.includes().iter().any(|include| {
-                include.round() == voting_round
-                    && support.get(include) == Some(&leader_reference)
-                    && votes.add(include.authority, &params.committee)
-            })
-        })
+    let evidence = |quorum| {
+        certificate_evidence(
+            window,
+            params,
+            &support,
+            leader_reference,
+            voting_round,
+            decision_round,
+            quorum,
+        )
     };
-    let (anchor_decision, anchor_commit) = anchor;
-    if certified {
-        (anchor_decision, anchor_commit)
+    if evidence(params.direct_commit_quorum) {
+        Resolution::Commit
+    } else if evidence(params.anchor_link_size) {
+        // The window is the real anchor's history: the threshold is anchor-linked.
+        Resolution::CertifiedUndecided
     } else {
-        (anchor_decision, top_scaled)
+        Resolution::Undecided
     }
 }
 
-/// Whether the window holds the direct-commit pattern for `leader_reference`:
-/// a `direct_commit_quorum` of decision-round blocks that are votes (merged
-/// certificates) or that carry a `certificate_quorum` of votes.
-fn direct_commit_evidence(
+/// Whether the window holds a `quorum` of certificate evidence for
+/// `leader_reference` at the decision round: votes (merged certificates) or
+/// blocks carrying a `certificate_quorum` of votes.
+fn certificate_evidence(
     window: &Window,
     params: &ReplayParams,
     support: &HashMap<BlockReference, BlockReference>,
     leader_reference: BlockReference,
     voting_round: RoundNumber,
     decision_round: RoundNumber,
+    quorum: u64,
 ) -> bool {
     let is_vote = |block: &Data<Block>| support.get(block.reference()) == Some(&leader_reference);
     if params.merged_certificates {
-        let mut votes = StakeAggregator::new(params.direct_commit_quorum);
+        let mut votes = StakeAggregator::new(quorum);
         window
             .blocks_at(decision_round)
             .iter()
             .any(|block| is_vote(block) && votes.add(block.author(), &params.committee))
     } else {
-        let mut carriers = StakeAggregator::new(params.direct_commit_quorum);
+        let mut carriers = StakeAggregator::new(quorum);
         window.blocks_at(decision_round).iter().any(|block| {
             let mut votes = StakeAggregator::new(params.certificate_quorum);
             let carries = block.includes().iter().any(|include| {
@@ -422,13 +611,14 @@ fn probe_rate(window: &Window, params: &ReplayParams, period: NonZeroU64) -> Opt
             .map(|block| *block.reference());
         total += 1;
         if let Some(leader_reference) = leader_reference
-            && direct_commit_evidence(
+            && certificate_evidence(
                 window,
                 params,
                 &support,
                 leader_reference,
                 voting_round,
                 decision_round,
+                params.direct_commit_quorum,
             )
         {
             succeeded += 1;
@@ -498,7 +688,10 @@ mod tests {
         test_util::{build_dag, build_dag_layer, committee, drop_leader},
     };
 
-    use super::{ReplayParams, Window, choose_period, collect_window, replay};
+    use super::{
+        ONE, ReplayParams, Resolution, Slot, Window, choose_period, classify_slots, collect_window,
+        expected_delay, mul, replay, resolution_law,
+    };
     use crate::protocol::{AdaptiveConfig, ConsensusProtocol, SteelheadPair};
 
     const INTERVAL: u64 = 32;
@@ -509,16 +702,30 @@ mod tests {
     }
 
     fn params_with_canary(committee: &Arc<Committee>, canary: Option<NonZeroU64>) -> ReplayParams {
+        let canary = canary.map_or(0, NonZeroU64::get);
+        let pair = SteelheadPair::MysticetiMahiMahi;
+        steelhead_params(committee, pair, 5, INTERVAL, MAX_PERIOD, canary)
+    }
+
+    /// Replay parameters of an adaptive Steelhead; `canary` 0 means none.
+    fn steelhead_params(
+        committee: &Arc<Committee>,
+        pair: SteelheadPair,
+        async_wave_length: RoundNumber,
+        interval: u64,
+        max_period: u64,
+        canary: u64,
+    ) -> ReplayParams {
         let spec = ConsensusProtocol::Steelhead {
-            pair: SteelheadPair::MysticetiMahiMahi,
+            pair,
             period: None,
-            async_wave_length: 5,
+            async_wave_length,
             adaptive: Some(AdaptiveConfig {
-                interval: INTERVAL,
-                max_period: NonZeroU64::new(MAX_PERIOD).unwrap(),
+                interval,
+                max_period: NonZeroU64::new(max_period).unwrap(),
                 epsilon_percent: 10,
             }),
-            canary,
+            canary: NonZeroU64::new(canary),
             leader_count: NonZeroUsize::new(1).unwrap(),
         };
         let protocol = spec.to_protocol(committee).expect("valid protocol");
@@ -770,5 +977,323 @@ mod tests {
                 "round {round}"
             );
         }
+    }
+
+    /// Reviewer C's BlueBottle window (n=16, authorities 5-7 crashed, honest
+    /// round-12 pivot, interval 8): the exact expectations, and the move 4 → 1.
+    #[test]
+    fn reviewer_example_scores_the_exact_expectation() {
+        let committee = committee(16);
+        let mut storage = Storage::new_for_test(&committee);
+        let crashed = [5, 6, 7].map(Authority::new);
+        let mut references = build_dag(&committee, &mut storage, None, 0);
+        for _ in 1..=12 {
+            references = build_dag_layer(
+                committee
+                    .authorities()
+                    .filter(|authority| !crashed.contains(authority))
+                    .map(|authority| (authority, references.clone()))
+                    .collect(),
+                &mut storage,
+            );
+        }
+        let pivot = references
+            .iter()
+            .find(|reference| reference.authority == Authority::new(0))
+            .expect("honest pivot");
+        let pivot = storage.block_reader().get_block(*pivot).expect("pivot");
+        let window = collect_window(storage.block_reader(), &pivot, 8);
+        let params = steelhead_params(&committee, SteelheadPair::BlueBottle, 3, 8, 4, 31);
+
+        // 273994809/2^24, 2201/2^7 and 79/2^2 rounds, in 2^63 fixed point.
+        let expected = [(1, 273994809 << 39), (2, 2201 << 56), (4, 79 << 61)];
+        for (candidate, score) in expected {
+            assert_eq!(
+                replay(&window, &params, period(candidate)),
+                score,
+                "k={candidate}"
+            );
+        }
+        assert_eq!(
+            choose_period(&window, &params, period(4), period(4), 10),
+            period(1)
+        );
+    }
+
+    /// A BlueBottle leader with weak-quorum votes is left to the anchor as
+    /// certified: the indirect threshold is `anchor_link_size`, not the strong quorum.
+    #[test]
+    fn bluebottle_indirect_rule_uses_the_anchor_link_size() {
+        let committee = committee(10);
+        let mut storage = Storage::new_for_test(&committee);
+        let round_5 = build_dag(&committee, &mut storage, None, 5);
+        let leader = Authority::new(5);
+        // Six votes: below the strong quorum (9), at least the weak one (5);
+        // four blames, short of a skip quorum.
+        let round_6 = build_dag_layer(
+            committee
+                .authorities()
+                .map(|authority| {
+                    let parents = if authority.index() < 6 {
+                        round_5.clone()
+                    } else {
+                        drop_leader(&round_5, leader)
+                    };
+                    (authority, parents)
+                })
+                .collect(),
+            &mut storage,
+        );
+        let top = build_dag(&committee, &mut storage, Some(round_6), 12);
+        let anchor = storage.block_reader().get_block(top[0]).expect("anchor");
+        let window = collect_window(storage.block_reader(), &anchor, 16);
+        let params = steelhead_params(&committee, SteelheadPair::BlueBottle, 3, 16, 4, 0);
+
+        let slots = classify_slots(&window, &params, period(4));
+        let Slot::Open { outcomes, .. } = &slots[(5 - window.floor) as usize] else {
+            panic!("round 5 decides inside the window");
+        };
+        assert_eq!(outcomes, &[(Resolution::CertifiedUndecided, ONE)]);
+    }
+
+    /// Seeded xorshift: deterministic randomness without a dev-dependency.
+    struct Xorshift(u64);
+
+    impl Xorshift {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % bound
+        }
+    }
+
+    /// The replay's deterministic passes for one outcome (a resolution per
+    /// open slot), in whole rounds.
+    fn outcome_delay(
+        slots: &[Slot],
+        resolutions: &[Option<Resolution>],
+        floor: RoundNumber,
+        top: RoundNumber,
+    ) -> u128 {
+        let mut decisions = vec![top; slots.len()];
+        let mut commits = vec![top; slots.len()];
+        for index in (0..slots.len()).rev() {
+            let (
+                Slot::Open {
+                    wave_length,
+                    decision_round,
+                    skip_round,
+                    ..
+                },
+                Some(resolution),
+            ) = (&slots[index], resolutions[index])
+            else {
+                continue;
+            };
+            match resolution {
+                Resolution::Commit => {
+                    decisions[index] = *decision_round;
+                    commits[index] = *decision_round;
+                }
+                Resolution::Skip => decisions[index] = *skip_round,
+                Resolution::CertifiedUndecided | Resolution::Undecided => {
+                    let start = index + *wave_length as usize;
+                    if let Some(anchor) = (start..slots.len()).find(|&j| commits[j] < top) {
+                        decisions[index] = decisions[anchor];
+                        if resolution == Resolution::CertifiedUndecided {
+                            commits[index] = commits[anchor];
+                        }
+                    }
+                }
+            }
+        }
+        let mut output = top;
+        let mut outputs = vec![top; slots.len()];
+        for index in (0..slots.len()).rev() {
+            output = output.min(commits[index]);
+            outputs[index] = output;
+        }
+        let mut gate = 0;
+        let mut delay = 0;
+        for (index, round) in (floor..=top).enumerate() {
+            delay += (outputs[index].max(gate) - round) as u128;
+            gate = gate.max(decisions[index]);
+        }
+        delay
+    }
+
+    /// The expectation by enumerating every outcome; `None` above `limit` outcomes.
+    fn brute_force(
+        slots: &[Slot],
+        floor: RoundNumber,
+        top: RoundNumber,
+        limit: usize,
+    ) -> Option<u128> {
+        let laws: Vec<Vec<(Option<Resolution>, u128)>> = slots
+            .iter()
+            .map(|slot| match slot {
+                Slot::Clipped => vec![(None, ONE)],
+                Slot::Open { outcomes, .. } => outcomes
+                    .iter()
+                    .map(|&(resolution, probability)| (Some(resolution), probability))
+                    .collect(),
+            })
+            .collect();
+        let count = laws
+            .iter()
+            .try_fold(1usize, |count, law| count.checked_mul(law.len()))?;
+        if count > limit {
+            return None;
+        }
+        let mut total = 0;
+        for mut outcome in 0..count {
+            let mut probability = ONE;
+            let mut resolutions = Vec::with_capacity(laws.len());
+            for law in &laws {
+                let (resolution, weight) = law[outcome % law.len()];
+                outcome /= law.len();
+                probability = mul(probability, weight);
+                resolutions.push(resolution);
+            }
+            total += probability * outcome_delay(slots, &resolutions, floor, top);
+        }
+        Some(total)
+    }
+
+    fn has_undecided(slots: &[Slot], top: RoundNumber) -> bool {
+        slots.iter().any(|slot| match slot {
+            Slot::Open {
+                decision_round,
+                outcomes,
+                ..
+            } => {
+                *decision_round < top
+                    && outcomes.iter().any(|(resolution, _)| {
+                        matches!(
+                            resolution,
+                            Resolution::CertifiedUndecided | Resolution::Undecided
+                        )
+                    })
+            }
+            Slot::Clipped => false,
+        })
+    }
+
+    /// Free slot tables (not necessarily realizable), heavy on undecided
+    /// candidates; dyadic weights keep the fixed point exact.
+    fn random_slots(rng: &mut Xorshift) -> (Vec<Slot>, RoundNumber, RoundNumber) {
+        let top = 9 + rng.below(5);
+        let floor = top - 8;
+        let shapes = [(3, 5, false), (3, 4, false), (2, 3, true)];
+        let (sync, asynchronous, merged) = shapes[rng.below(3) as usize];
+        let candidate = [1, 2, 4][rng.below(3) as usize];
+        let slots = (floor..=top)
+            .map(|round| {
+                let wave_length = if round % candidate == 0 {
+                    asynchronous
+                } else {
+                    sync
+                };
+                let decision_round = round + wave_length - 1;
+                if decision_round > top {
+                    return Slot::Clipped;
+                }
+                let outcomes = if wave_length == sync && rng.below(10) < 3 {
+                    let total = [1, 2, 4][rng.below(3) as usize];
+                    let succeeded = rng.below(total + 1) as u128;
+                    resolution_law([succeeded, total as u128 - succeeded, 0, 0], total as u128)
+                } else {
+                    let mut counts = [0; 4];
+                    for _ in 0..4 {
+                        counts[rng.below(4) as usize] += 1;
+                    }
+                    resolution_law(counts, 4)
+                };
+                let skip_round = if merged {
+                    decision_round
+                } else {
+                    decision_round - 1
+                };
+                Slot::Open {
+                    wave_length,
+                    decision_round,
+                    skip_round,
+                    outcomes,
+                }
+            })
+            .collect();
+        (slots, floor, top)
+    }
+
+    /// A random n=4 DAG: each block drops up to one parent, often the leader.
+    fn build_random_dag(
+        committee: &Arc<Committee>,
+        storage: &mut Storage,
+        depth: RoundNumber,
+        rng: &mut Xorshift,
+    ) -> Vec<BlockReference> {
+        let n = committee.len() as u64;
+        let mut references = build_dag(committee, storage, None, 0);
+        for round in 1..=depth {
+            let previous = references.clone();
+            references = build_dag_layer(
+                committee
+                    .authorities()
+                    .map(|authority| {
+                        let parents = match rng.below(4) {
+                            0 | 1 if round > 1 => {
+                                drop_leader(&previous, Authority::new((round - 1) % n))
+                            }
+                            2 if round > 1 => drop_leader(&previous, Authority::new(rng.below(n))),
+                            _ => previous.clone(),
+                        };
+                        (authority, parents)
+                    })
+                    .collect(),
+                storage,
+            );
+        }
+        references
+    }
+
+    #[test]
+    fn exact_delay_matches_brute_force() {
+        let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
+        let mut compared = 0;
+        let mut undecided = 0;
+        for _ in 0..400 {
+            let (slots, floor, top) = random_slots(&mut rng);
+            if let Some(expected) = brute_force(&slots, floor, top, 1 << 16) {
+                assert_eq!(expected_delay(&slots, floor, top), expected, "{slots:?}");
+                compared += 1;
+                undecided += has_undecided(&slots, top) as usize;
+            }
+        }
+
+        let committee = committee(4);
+        for trial in 0..100 {
+            let mut storage = Storage::new_for_test(&committee);
+            let depth = 11 + rng.below(8);
+            let top = build_random_dag(&committee, &mut storage, depth, &mut rng);
+            let anchor = top[rng.below(top.len() as u64) as usize];
+            let anchor = storage.block_reader().get_block(anchor).expect("anchor");
+            let window = collect_window(storage.block_reader(), &anchor, 10);
+            let async_wave_length = [4, 5][trial % 2];
+            let canary = rng.below(2);
+            let pair = SteelheadPair::MysticetiMahiMahi;
+            let params = steelhead_params(&committee, pair, async_wave_length, 10, 4, canary);
+            for candidate in [1, 2, 4] {
+                let slots = classify_slots(&window, &params, period(candidate));
+                let Some(expected) = brute_force(&slots, window.floor, window.top, 1 << 16) else {
+                    continue;
+                };
+                assert_eq!(replay(&window, &params, period(candidate)), expected);
+                compared += 1;
+                undecided += has_undecided(&slots, window.top) as usize;
+            }
+        }
+        assert!(compared >= 500, "compared {compared}");
+        assert!(undecided >= 100, "undecided {undecided}");
     }
 }
