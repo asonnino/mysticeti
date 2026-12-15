@@ -15,4 +15,5 @@
 - [#261 canary seam](project_261_canary_seam.md) — Modal timeout variant replaces EveryNth/Dynamic; canary:null equivalence proofs; period=Some(max_period) rewrite is load-bearing for cell init
 - [#237 probe-replay seam](project_237_probe_replay_seam.md) — probe-aware replay + retention 512; canary-1/None inertness, wasted probe pass at canary=1, unenforced coprimality
 - [Direct-verdict cache seam](project_direct_verdict_cache.md) — scan reuses try_commit direct verdicts; exact under <=f equivocators, 0% hits on starved DAGs, nm-based asm audit method
+- [Exact replay DP](project_exact_replay_dp.md) — expected_delay port of exact_dp.py + per-round support tables; reference-module bit-identity guard; n50-i128 36 ms; w<=5 encoding limit
 - [Benchmark codegen-units](feedback_codegen_units_benchmarks.md) — fix cgu on both sides and name it; default 16 CGU swings replay ~40% on unrelated edits
