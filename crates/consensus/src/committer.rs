@@ -9,6 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 use crate::{
@@ -468,16 +469,21 @@ impl Committer {
                     // rounds, which say little about either rule. Keep the period.
                     current
                 } else {
+                    let started = Instant::now();
                     let window =
                         replay::collect_window(&self.block_reader, &anchor, adaptive.interval);
                     let params = mode.replay_params.as_ref().expect("adaptive has params");
-                    replay::choose_period(
+                    let chosen = replay::choose_period(
                         &window,
                         params,
                         current,
                         adaptive.max_period,
                         adaptive.epsilon_percent,
-                    )
+                    );
+                    if let Some(metrics) = &self.metrics {
+                        metrics.observe_steelhead_replay(started.elapsed());
+                    }
+                    chosen
                 }
             }
             None => current,
@@ -491,6 +497,9 @@ impl Committer {
         mode.scans_done += 1;
         if let Some(metrics) = &self.metrics {
             metrics.set_steelhead_period(chosen.get());
+            if chosen != current {
+                metrics.inc_steelhead_period_change(chosen > current);
+            }
         }
     }
 

@@ -431,6 +431,122 @@ def weather_jobs():
     return jobs
 
 
+# n = 50 timeline of the CCS'27 campaigns (the weather campaign's at n = 50).
+N50_START, N50_END, N50_DURATION = 30, 150, 210
+N50_CRASHED = tuple(range(50 - 16, 50))
+
+
+def n50_job(campaign, name, pair, proto, consensus, delay=None, crashed=False,
+            leader_timeout_ms=LEADER_TIMEOUT_MS, window=(N50_START, N50_END),
+            duration=N50_DURATION, **params):
+    """One n = 50 timeline run: the `delay` model held over `window`, or the last f
+    replicas crashed at its start."""
+    start, end = window
+    if crashed:
+        conditions = None
+        crashes = [{"replica": replica, "at_secs": start} for replica in N50_CRASHED]
+        phases = [Phase("healthy", 0, start), Phase("attack", start, duration)]
+    else:
+        conditions = [{"from_secs": start, "model": delay}, {"from_secs": end}]
+        crashes = None
+        phases = attack_phases(start, end, duration)
+    return Job(
+        name=name,
+        campaign=campaign,
+        params=dict(committee=50, pair=pair, proto=proto, load=TIMELINE_LOAD, **params),
+        spec=run_spec(50, params["seed"], duration, TIMELINE_LOAD, consensus,
+                        conditions=conditions, crashes=crashes, sample_interval_secs=5,
+                        leader_timeout_ms=leader_timeout_ms),
+        phases=phases,
+    )
+
+
+def late_jobs():
+    """Mysticeti under the partial and full random delays at n = 50, held from
+    130 s to 150 s only: the weather figure draws their healthy phases."""
+    return [
+        n50_job("late", f"late--n50--mm--{model}--myst--x20--s{seed}", "mm", "myst",
+                mysticeti(), delay=WEATHER[model], window=(130, 150), model=model,
+                seed=seed)
+        for model in ("full", "partial")
+        for seed in WEATHER_SEEDS
+    ]
+
+
+# E1: adversaries aimed at the adaptation, all at the weather campaign's
+# targeted delay. 100% of the authorities is the weather `targeted` condition.
+ADVERSARY_DELAY_MS = WEATHER["targeted"]["delay_ms"]
+ADVERSARY_CANARY = 31
+ADVERSARIES = {
+    "canary": {"spare_canary": ADVERSARY_CANARY},
+    **{f"toggle{rounds}": {"toggle_rounds": rounds} for rounds in (64, 128, 256)},
+    **{f"frac{percent}": {"authority_percent": percent} for percent in (10, 25, 50)},
+}
+
+
+def adversary_jobs():
+    jobs = []
+    for pair in PAIRS:
+        for proto, consensus in weather_grid(pair).items():
+            for adversary, knobs in ADVERSARIES.items():
+                delay = {"kind": "targeted-leader-delay", "delay_ms": ADVERSARY_DELAY_MS,
+                         **knobs}
+                for seed in WEATHER_SEEDS:
+                    jobs.append(n50_job(
+                        "adversary", f"adversary--n50--{pair}--{adversary}--{proto}--s{seed}",
+                        pair, proto, consensus, delay=delay, model=adversary, seed=seed))
+    return jobs
+
+
+# E2: the cost of the transitions, one knob at a time around the headline
+# default, under a long targeted delay (the descent and the recovery both fit).
+TRANSITION_WINDOW, TRANSITION_DURATION = (30, 330), 450
+TRANSITION_VARIANTS = {
+    "default": (128, 10, 31),
+    "i256": (256, 10, 31),
+    "i512": (512, 10, 31),
+    "e2": (128, 2, 31),
+    "e25": (128, 25, 31),
+    "c15": (128, 10, 15),
+    "c63": (128, 10, 63),
+}
+
+
+def transition_jobs():
+    grid = {"myst": mysticeti(), "mahi5": mahi(5)}
+    for slug, (interval, epsilon, canary) in TRANSITION_VARIANTS.items():
+        adaptive = {"interval": interval, "max_period": 64, "epsilon_percent": epsilon}
+        grid[f"sh-{slug}"] = steelhead(PAIR_TAG["mm"], adaptive=adaptive, canary=canary)
+    return [
+        n50_job("transition", f"transition--n50--mm--{proto}--s{seed}", "mm", proto,
+                consensus, delay=WEATHER["targeted"], window=TRANSITION_WINDOW,
+                duration=TRANSITION_DURATION, model="targeted", seed=seed)
+        for proto, consensus in grid.items()
+        for seed in WEATHER_SEEDS
+    ]
+
+
+# E3: timeout-tuned baselines; the weather delays and crash, at longer leader
+# timeouts, for the sync rule and adaptive Steelhead.
+TIMEOUTS_MS = [200, 400, 800]
+TIMEOUT_MODELS = ["targeted", "partial", "full", "crash"]
+
+
+def timeout_jobs():
+    grid = {"myst": mysticeti(), "sh-ada": weather_grid("mm")["sh-ada"]}
+    jobs = []
+    for timeout in TIMEOUTS_MS:
+        for proto, consensus in grid.items():
+            for model in TIMEOUT_MODELS:
+                for seed in WEATHER_SEEDS:
+                    jobs.append(n50_job(
+                        "timeout", f"timeout--n50--mm--{model}--{proto}--t{timeout}--s{seed}",
+                        "mm", proto, consensus, delay=WEATHER.get(model),
+                        crashed=(model == "crash"), leader_timeout_ms=timeout,
+                        model=model, timeout_ms=timeout, seed=seed))
+    return jobs
+
+
 # Feasibility diagnostic: the two heavy weather panes (full, partial) at n=50 on
 # a short 60s timeline, so the runs actually complete and reveal whether
 # Steelhead adapts under sustained delay (few no-commit ticks) rather than merely
@@ -606,7 +722,8 @@ def all_jobs():
     jobs = (smoke_jobs() + good_jobs() + attack_jobs() + sched_jobs()
             + adaptive_jobs() + async_jobs() + profile_jobs() + storm_jobs()
             + canary_jobs() + interval_jobs() + ablation_jobs() + weather_jobs() + recovery_jobs()
-            + trunc_jobs() + phi_jobs() + diag_jobs())
+            + trunc_jobs() + phi_jobs() + diag_jobs() + late_jobs() + adversary_jobs()
+            + transition_jobs() + timeout_jobs())
     names = [job.name for job in jobs]
     assert len(names) == len(set(names)), "job names must be unique"
     return jobs

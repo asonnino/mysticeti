@@ -1,7 +1,7 @@
 // Copyright (c) Mysten Labs, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{fmt, ops::Range, time::Duration};
+use std::{fmt, num::NonZeroU64, ops::Range, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -89,8 +89,21 @@ pub struct ConditionPhase {
 pub enum DelayModel {
     /// Delay every message from and to the current known leaders (the
     /// round-robin cohort of the adversary's tracked round). Blind to the
-    /// fake coin: async slots remain untargetable.
-    TargetedLeaderDelay { delay_ms: u64 },
+    /// fake coin: async slots remain untargetable. The optional knobs narrow
+    /// which leader rounds are delayed; all set ones must agree.
+    TargetedLeaderDelay {
+        delay_ms: u64,
+        /// Serve the canaried rounds (multiples of this, as the protocol's
+        /// canary): their leaders are never delayed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spare_canary: Option<NonZeroU64>,
+        /// Delay for this many rounds, then pause for as many, from round 0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        toggle_rounds: Option<NonZeroU64>,
+        /// Delay only this percentage of the authorities, evenly spread.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        authority_percent: Option<u8>,
+    },
     /// Adversarial scheduler: hold every message until the next burst
     /// boundary, releasing traffic in bursts of maximal reordering.
     ScheduledAsynchrony { burst_ms: u64 },
@@ -117,7 +130,16 @@ impl DelayModel {
     /// Panic on parameters the model cannot run with.
     fn validate(&self) {
         match self {
-            Self::TargetedLeaderDelay { .. } => {}
+            Self::TargetedLeaderDelay {
+                authority_percent, ..
+            } => {
+                if let Some(percent) = authority_percent {
+                    assert!(
+                        (1..=100).contains(percent),
+                        "authority_percent ({percent}) must be within 1..=100"
+                    );
+                }
+            }
             Self::ScheduledAsynchrony { burst_ms } => {
                 assert!(*burst_ms > 0, "burst_ms must be positive");
             }

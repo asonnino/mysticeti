@@ -26,7 +26,7 @@ use self::{
     coarse::CoarseMetrics,
     names::{
         COMMIT_TYPE_DIRECT_COMMIT, COMMIT_TYPE_DIRECT_SKIP, COMMIT_TYPE_INDIRECT_COMMIT,
-        COMMIT_TYPE_INDIRECT_SKIP,
+        COMMIT_TYPE_INDIRECT_SKIP, DIRECTION_DOWN, DIRECTION_UP,
     },
     precise::PreciseMetrics,
 };
@@ -116,6 +116,20 @@ impl Metrics {
     /// The Steelhead period in force (0 = infinite, i.e. pure sync rule).
     pub fn set_steelhead_period(&self, period: u64) {
         self.coarse.steelhead_period.set(period as i64);
+    }
+
+    pub fn observe_steelhead_replay(&self, elapsed: Duration) {
+        self.coarse
+            .steelhead_replay_seconds
+            .inc_by(elapsed.as_secs_f64());
+    }
+
+    pub fn inc_steelhead_period_change(&self, up: bool) {
+        let direction = if up { DIRECTION_UP } else { DIRECTION_DOWN };
+        self.coarse
+            .steelhead_period_changes_total
+            .with_label_values(&[direction])
+            .inc();
     }
 
     pub fn benchmark_duration_secs(&self) -> u64 {

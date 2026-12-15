@@ -13,14 +13,39 @@ use super::names::{
     BLOCK_STORE_LOADED_BLOCKS, BLOCK_STORE_UNLOADED_BLOCKS, BLOCK_SYNC_REQUESTS_RECEIVED,
     BLOCK_SYNC_REQUESTS_SENT, COMMITTED_LEADERS_TOTAL, CORE_LOCK_DEQUEUED, CORE_LOCK_ENQUEUED,
     CORE_LOCK_UTIL, GLOBAL_IN_MEMORY_BLOCKS, GLOBAL_IN_MEMORY_BLOCKS_BYTES, INTER_BLOCK_LATENCY_S,
-    LABEL_AUTHORITY, LABEL_COMMIT_TYPE, LABEL_FULFILLED, LABEL_PROC, LATENCY_S, LATENCY_SQUARED_S,
-    LEADER_TIMEOUT_TOTAL, MISSING_BLOCKS, STEELHEAD_PERIOD, SUBMITTED_TRANSACTIONS,
+    LABEL_AUTHORITY, LABEL_COMMIT_TYPE, LABEL_DIRECTION, LABEL_FULFILLED, LABEL_PROC, LATENCY_S,
+    LATENCY_SQUARED_S, LEADER_TIMEOUT_TOTAL, MISSING_BLOCKS, STEELHEAD_PERIOD,
+    STEELHEAD_PERIOD_CHANGES_TOTAL, STEELHEAD_REPLAY_SECONDS, SUBMITTED_TRANSACTIONS,
     UTILIZATION_TIMER, WAL_MAPPINGS,
 };
 
 const LATENCY_SEC_BUCKETS: &[f64] = &[
     0.1, 0.2, 0.3, 0.35, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1., 1.25, 1.5, 1.75, 2., 3.0, 5., 10.,
 ];
+
+/// Transaction latency buckets fine enough for whole-run percentiles: (up to,
+/// step) in milliseconds, at most 10% wide from 250 ms to 20 s.
+const TRANSACTION_LATENCY_MS_STEPS: &[(u64, u64)] = &[
+    (500, 25),
+    (1_000, 50),
+    (2_000, 100),
+    (5_000, 200),
+    (10_000, 500),
+    (20_000, 1_000),
+    (60_000, 5_000),
+];
+
+fn transaction_latency_buckets() -> Vec<f64> {
+    let mut buckets = Vec::new();
+    let mut bound = 0;
+    for &(up_to, step) in TRANSACTION_LATENCY_MS_STEPS {
+        while bound < up_to {
+            bound += step;
+            buckets.push(bound as f64 / 1_000.0);
+        }
+    }
+    buckets
+}
 
 pub(super) struct CoarseMetrics {
     pub benchmark_duration: IntCounter,
@@ -37,6 +62,8 @@ pub(super) struct CoarseMetrics {
 
     pub wal_mappings: IntGauge,
     pub steelhead_period: IntGauge,
+    pub steelhead_replay_seconds: Counter,
+    pub steelhead_period_changes_total: IntCounterVec,
 
     pub core_lock_util: IntCounter,
     pub core_lock_enqueued: IntCounter,
@@ -64,7 +91,7 @@ impl CoarseMetrics {
             latency_s: register_histogram_with_registry!(
                 LATENCY_S,
                 "End-to-end transaction commit latency (s)",
-                LATENCY_SEC_BUCKETS.to_vec(),
+                transaction_latency_buckets(),
                 registry,
             )
             .unwrap(),
@@ -133,6 +160,19 @@ impl CoarseMetrics {
             steelhead_period: register_int_gauge_with_registry!(
                 STEELHEAD_PERIOD,
                 "Steelhead period in force (0 = infinite, i.e. pure sync rule)",
+                registry,
+            )
+            .unwrap(),
+            steelhead_replay_seconds: register_counter_with_registry!(
+                STEELHEAD_REPLAY_SECONDS,
+                "Time spent choosing the Steelhead period (s)",
+                registry,
+            )
+            .unwrap(),
+            steelhead_period_changes_total: register_int_counter_vec_with_registry!(
+                STEELHEAD_PERIOD_CHANGES_TOTAL,
+                "Steelhead period changes, up or down",
+                &[LABEL_DIRECTION],
                 registry,
             )
             .unwrap(),

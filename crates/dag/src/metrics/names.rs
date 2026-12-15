@@ -27,6 +27,8 @@ pub const CORE_LOCK_ENQUEUED: &str = "core_lock_enqueued";
 pub const CORE_LOCK_DEQUEUED: &str = "core_lock_dequeued";
 pub const WAL_MAPPINGS: &str = "wal_mappings";
 pub const STEELHEAD_PERIOD: &str = "steelhead_period";
+pub const STEELHEAD_REPLAY_SECONDS: &str = "steelhead_replay_seconds";
+pub const STEELHEAD_PERIOD_CHANGES_TOTAL: &str = "steelhead_period_changes_total";
 pub const UTILIZATION_TIMER: &str = "utilization_timer";
 pub const GLOBAL_IN_MEMORY_BLOCKS: &str = "global_in_memory_blocks";
 pub const GLOBAL_IN_MEMORY_BLOCKS_BYTES: &str = "global_in_memory_blocks_bytes";
@@ -36,6 +38,11 @@ pub const LABEL_AUTHORITY: &str = "authority";
 pub const LABEL_COMMIT_TYPE: &str = "commit_type";
 pub const LABEL_FULFILLED: &str = "fulfilled";
 pub const LABEL_PROC: &str = "proc";
+pub const LABEL_DIRECTION: &str = "direction";
+
+// Values for the `direction` label on `steelhead_period_changes_total`.
+pub const DIRECTION_UP: &str = "up";
+pub const DIRECTION_DOWN: &str = "down";
 
 // Values for the `commit_type` label on `committed_leaders_total`.
 pub const COMMIT_TYPE_DIRECT_COMMIT: &str = "direct-commit";
