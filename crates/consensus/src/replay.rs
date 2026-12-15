@@ -33,11 +33,7 @@
 //! sync, never over-adopting it). With no probes in the window the replay
 //! falls back to exact whole-window evidence.
 
-use std::{
-    collections::{HashMap, HashSet},
-    num::NonZeroU64,
-    sync::Arc,
-};
+use std::{collections::HashSet, num::NonZeroU64, sync::Arc};
 
 use dag::{
     authority::Authority,
@@ -72,7 +68,7 @@ pub struct ReplayParams {
     pub async_wave_length: RoundNumber,
     /// The execution-side canary schedule: only canaried rounds carry
     /// manufactured sync evidence, so the replay probes those and
-    /// extrapolates to the rest (see [`replay`]).
+    /// extrapolates to the rest (see [`choose_period`]).
     pub canary: Option<NonZeroU64>,
 }
 
@@ -136,41 +132,168 @@ impl Window {
         &self.rounds[(round - self.floor) as usize]
     }
 
-    /// First-seen support within the window: for each window block at rounds
-    /// `target_round..=span_top`, which block of `(author, target_round)` it
-    /// supports, mirroring the committer's DFS order via a bottom-up pass.
-    fn support_map(
-        &self,
-        author: Authority,
-        target_round: RoundNumber,
-        span_top: RoundNumber,
-    ) -> HashMap<BlockReference, BlockReference> {
-        let mut support: HashMap<BlockReference, BlockReference> = HashMap::new();
-        for round in target_round..=span_top.min(self.top) {
-            for block in self.blocks_at(round) {
-                let own = *block.reference();
-                if round == target_round {
-                    if block.author() == author {
-                        support.insert(own, own);
-                    }
-                    continue;
+    /// The window index of the slot's leader block: the min digest among
+    /// equivocating blocks (a Byzantine window must never panic here).
+    fn leader_index(&self, author: Authority, round: RoundNumber) -> Option<u32> {
+        self.blocks_at(round)
+            .iter()
+            .position(|block| block.author() == author)
+            .map(|index| index as u32)
+    }
+}
+
+/// An include within the window, packed: its index in its round, its author,
+/// and its round as an offset from the floor.
+#[derive(Clone, Copy)]
+struct Link {
+    index: u32,
+    author: u16,
+    round_offset: u16,
+}
+
+impl Link {
+    fn round(self, floor: RoundNumber) -> RoundNumber {
+        floor + self.round_offset as RoundNumber
+    }
+
+    fn author(self) -> Authority {
+        Authority::new(self.author as u64)
+    }
+}
+
+/// Every window block's includes at or above the floor, in order, in one flat
+/// array (the window is closed above its floor).
+struct WindowLinks {
+    floor: RoundNumber,
+    links: Vec<Link>,
+    /// Per round, the flat index of its first block.
+    round_starts: Vec<usize>,
+    /// Per flat block, the index of its first link; one more entry at the end.
+    block_starts: Vec<usize>,
+}
+
+impl WindowLinks {
+    fn new(window: &Window) -> Self {
+        let mut links = Vec::new();
+        let mut round_starts = Vec::with_capacity(window.rounds.len());
+        let mut block_starts = vec![0];
+        for blocks in &window.rounds {
+            round_starts.push(block_starts.len() - 1);
+            for block in blocks {
+                let includes = block.includes().iter();
+                for include in includes.filter(|include| include.round() >= window.floor) {
+                    let index = window
+                        .blocks_at(include.round())
+                        .binary_search_by_key(&(include.authority, include.digest), |peer| {
+                            (peer.author(), peer.reference().digest)
+                        })
+                        .expect("the window holds every include above its floor");
+                    links.push(Link {
+                        index: index as u32,
+                        author: u16::try_from(include.authority.index()).expect("committee size"),
+                        round_offset: u16::try_from(include.round() - window.floor)
+                            .expect("window span"),
+                    });
                 }
-                for include in block.includes() {
-                    if include.round() < target_round {
-                        continue;
-                    }
-                    if include.author_round() == (author, target_round) {
-                        support.insert(own, *include);
-                        break;
-                    }
-                    if let Some(supported) = support.get(include) {
-                        support.insert(own, *supported);
-                        break;
+                block_starts.push(links.len());
+            }
+        }
+        Self {
+            floor: window.floor,
+            links,
+            round_starts,
+            block_starts,
+        }
+    }
+
+    /// The links of block `index` of `round`, in include order.
+    fn of(&self, round: RoundNumber, index: usize) -> &[Link] {
+        let block = self.round_starts[(round - self.floor) as usize] + index;
+        &self.links[self.block_starts[block]..self.block_starts[block + 1]]
+    }
+}
+
+/// No supported block.
+const NONE: u32 = u32::MAX;
+
+/// First-seen support of one target round, for every author at once:
+/// `rows[round - target][block * n + author]` is the index of the target-round
+/// block of `author` that `block` supports, or [`NONE`].
+struct SupportTable {
+    target: RoundNumber,
+    committee_size: usize,
+    rows: Vec<Vec<u32>>,
+}
+
+impl SupportTable {
+    /// Mirrors the committer's DFS order: for each author, a block supports
+    /// what its first include (in order) that is or supports its block does.
+    fn new(
+        window: &Window,
+        links: &WindowLinks,
+        committee_size: usize,
+        target: RoundNumber,
+        span_top: RoundNumber,
+    ) -> Self {
+        let mut authors: Vec<Authority> = window
+            .blocks_at(target)
+            .iter()
+            .map(|block| block.author())
+            .collect();
+        authors.dedup();
+        let present = authors.len();
+
+        let mut rows: Vec<Vec<u32>> = Vec::new();
+        for round in target..=span_top.min(window.top) {
+            let blocks = window.blocks_at(round);
+            let mut row = vec![NONE; blocks.len() * committee_size];
+            if round == target {
+                for (index, block) in blocks.iter().enumerate() {
+                    row[index * committee_size + block.author().index()] = index as u32;
+                }
+            } else {
+                for (index, supports) in row.chunks_exact_mut(committee_size).enumerate() {
+                    let mut filled = 0;
+                    for link in links.of(round, index) {
+                        let link_round = link.round(window.floor);
+                        if link_round < target {
+                            continue;
+                        }
+                        if link_round == target {
+                            let entry = &mut supports[link.author as usize];
+                            if *entry == NONE {
+                                *entry = link.index;
+                                filled += 1;
+                            }
+                        } else {
+                            let start = link.index as usize * committee_size;
+                            let source = &rows[(link_round - target) as usize]
+                                [start..start + committee_size];
+                            for (entry, supported) in supports.iter_mut().zip(source) {
+                                if *entry == NONE && *supported != NONE {
+                                    *entry = *supported;
+                                    filled += 1;
+                                }
+                            }
+                        }
+                        if filled == present {
+                            break;
+                        }
                     }
                 }
             }
+            rows.push(row);
         }
-        support
+        Self {
+            target,
+            committee_size,
+            rows,
+        }
+    }
+
+    /// The target-round block of `author` that block `index` of `round` supports.
+    fn supported(&self, round: RoundNumber, index: usize, author: Authority) -> u32 {
+        self.rows[(round - self.target) as usize][index * self.committee_size + author.index()]
     }
 }
 
@@ -185,17 +308,18 @@ fn mul(left: Scaled, right: Scaled) -> Scaled {
     (left * right) >> 63
 }
 
-/// How one candidate leader of a slot resolves on the window's evidence.
+/// How one candidate leader of a slot resolves on the window's evidence; the
+/// discriminant indexes [`RESOLUTIONS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Resolution {
     /// Direct commit: decided and committed at the decision round.
-    Commit,
+    Commit = 0,
     /// Direct skip: decided at the skip round, never committed.
-    Skip,
+    Skip = 1,
     /// Undecided, indirect threshold present: decided and committed with its anchor.
-    CertifiedUndecided,
+    CertifiedUndecided = 2,
     /// Undecided, threshold absent: decided with its anchor, never committed.
-    Undecided,
+    Undecided = 3,
 }
 
 const RESOLUTIONS: [Resolution; 4] = [
@@ -231,17 +355,146 @@ fn resolution_law(counts: [u128; 4], total: u128) -> Vec<(Resolution, Scaled)> {
 
 /// Replay the window under `period` and return the expected total output
 /// delay, in [`ONE`] units (comparable across candidates: same rounds).
+#[cfg(any(test, feature = "test-utils"))]
 pub fn replay(window: &Window, params: &ReplayParams, period: NonZeroU64) -> Scaled {
+    period_score(window, params, &classify_window(window, params), period)
+}
+
+/// The expected total output delay of `period`, from the window's classes.
+fn period_score(
+    window: &Window,
+    params: &ReplayParams,
+    classes: &[RoundClasses],
+    period: NonZeroU64,
+) -> Scaled {
     expected_delay(
-        &classify_slots(window, params, period),
+        &slots(window, params, classes, period),
         window.floor,
         window.top,
     )
 }
 
-/// Classify every slot of the window under `period`, floor to top.
-fn classify_slots(window: &Window, params: &ReplayParams, period: NonZeroU64) -> Vec<Slot> {
-    let probes = probe_rate(window, params, period);
+/// The voting and decision rounds of a slot at `round` with `wave_length`.
+fn slot_rounds(
+    params: &ReplayParams,
+    round: RoundNumber,
+    wave_length: RoundNumber,
+) -> (RoundNumber, RoundNumber) {
+    let decision_round = round + wave_length - 1;
+    let voting_round = if params.merged_certificates {
+        decision_round
+    } else {
+        decision_round - 1
+    };
+    (voting_round, decision_round)
+}
+
+/// What every candidate period may ask of one round, classified once per
+/// window; `None` where the decision round is above the top.
+#[derive(Clone, Copy, Default)]
+struct RoundClasses {
+    /// Resolution counts over all candidates, at the async wave length.
+    async_counts: Option<[u128; 4]>,
+    /// The round-robin leader's resolution, at the sync wave length.
+    sync_leader: Option<Resolution>,
+    /// On canaried rounds, whether the round-robin leader has direct-commit
+    /// evidence (a probe).
+    sync_probe: Option<bool>,
+}
+
+/// Classify every round of the window once, for every candidate period.
+fn classify_window(window: &Window, params: &ReplayParams) -> Vec<RoundClasses> {
+    let links = WindowLinks::new(window);
+    let committee_size = params.committee.len();
+    let longest = params.sync_wave_length.max(params.async_wave_length);
+    let shortest = params.sync_wave_length.min(params.async_wave_length);
+    (window.floor..=window.top)
+        .map(|round| {
+            let mut classes = RoundClasses::default();
+            if round + shortest - 1 > window.top {
+                return classes;
+            }
+            let table =
+                SupportTable::new(window, &links, committee_size, round, round + longest - 1);
+
+            let (voting_round, decision_round) =
+                slot_rounds(params, round, params.async_wave_length);
+            if decision_round <= window.top {
+                let mut counts = [0; 4];
+                for author in params.committee.authorities() {
+                    let resolution = classify_candidate(
+                        window,
+                        params,
+                        &links,
+                        &table,
+                        author,
+                        voting_round,
+                        decision_round,
+                    );
+                    counts[resolution as usize] += 1;
+                }
+                classes.async_counts = Some(counts);
+            }
+
+            let (voting_round, decision_round) =
+                slot_rounds(params, round, params.sync_wave_length);
+            if decision_round <= window.top {
+                // Known leader, offset 0: the round-robin schedule.
+                let leader = Authority::new(round % committee_size as u64);
+                classes.sync_leader = Some(classify_candidate(
+                    window,
+                    params,
+                    &links,
+                    &table,
+                    leader,
+                    voting_round,
+                    decision_round,
+                ));
+                // Only canaried rounds are probes.
+                classes.sync_probe = params.is_canaried(round).then(|| {
+                    window
+                        .leader_index(leader, round)
+                        .is_some_and(|leader_index| {
+                            certificate_evidence(
+                                window,
+                                params,
+                                &links,
+                                &table,
+                                leader,
+                                leader_index,
+                                voting_round,
+                                decision_round,
+                                params.direct_commit_quorum,
+                            )
+                        })
+                });
+            }
+            classes
+        })
+        .collect()
+}
+
+/// The slots of the window under `period`, floor to top, read from its classes.
+fn slots(
+    window: &Window,
+    params: &ReplayParams,
+    classes: &[RoundClasses],
+    period: NonZeroU64,
+) -> Vec<Slot> {
+    let classes_at = |round: RoundNumber| &classes[(round - window.floor) as usize];
+
+    // Probe the canaried sync slots of `period`: those rounds carried the
+    // execution-side leader wait, so their direct-commit evidence is honest.
+    // No probe in the window (no canary, or every canaried round lands on an
+    // async slot) falls back to exact whole-window evidence.
+    let (succeeded, total) = (window.floor..=window.top)
+        .filter(|round| !round.is_multiple_of(period.get()) && params.is_canaried(*round))
+        .filter_map(|round| classes_at(round).sync_probe)
+        .fold((0, 0), |(succeeded, total), success| {
+            (succeeded + success as u128, total + 1)
+        });
+    let probes = (total > 0).then_some((succeeded, total));
+
     (window.floor..=window.top)
         .map(|round| {
             let is_async = round.is_multiple_of(period.get());
@@ -250,15 +503,10 @@ fn classify_slots(window: &Window, params: &ReplayParams, period: NonZeroU64) ->
             } else {
                 params.sync_wave_length
             };
-            let decision_round = round + wave_length - 1;
+            let (voting_round, decision_round) = slot_rounds(params, round, wave_length);
             if decision_round > window.top {
                 return Slot::Clipped;
             }
-            let voting_round = if params.merged_certificates {
-                decision_round
-            } else {
-                decision_round - 1
-            };
 
             let outcomes = if !is_async
                 && !params.is_canaried(round)
@@ -269,27 +517,18 @@ fn classify_slots(window: &Window, params: &ReplayParams, period: NonZeroU64) ->
                 // decision round with the probes' success rate, otherwise a
                 // direct skip.
                 resolution_law([succeeded, total - succeeded, 0, 0], total)
+            } else if is_async {
+                let counts = classes_at(round)
+                    .async_counts
+                    .expect("decided in the window");
+                resolution_law(counts, params.committee.len() as u128)
             } else {
-                let candidates: Vec<Authority> = if is_async {
-                    params.committee.authorities().collect()
-                } else {
-                    // Known leader, offset 0: the round-robin schedule.
-                    vec![Authority::new(round % params.committee.len() as u64)]
-                };
-                let total = candidates.len() as u128;
+                let resolution = classes_at(round)
+                    .sync_leader
+                    .expect("decided in the window");
                 let mut counts = [0; 4];
-                for author in candidates {
-                    let resolution = classify_candidate(
-                        window,
-                        params,
-                        author,
-                        round,
-                        voting_round,
-                        decision_round,
-                    );
-                    counts[resolution as usize] += 1;
-                }
-                resolution_law(counts, total)
+                counts[resolution as usize] = 1;
+                resolution_law(counts, 1)
             };
             Slot::Open {
                 wave_length,
@@ -417,6 +656,12 @@ fn expected_delay(slots: &[Slot], floor: RoundNumber, top: RoundNumber) -> Scale
         })
         .max()
         .unwrap_or(1);
+    // The state packs two bits per look-ahead round plus the flag into a `u32`,
+    // and the scratch table holds `2^(2w + 1)` states.
+    assert!(
+        lookahead <= 7,
+        "wave length {lookahead} exceeds the DP state"
+    );
     let width = 2 * lookahead;
     let mask = (1 << width) - 1;
     let flag = 1 << width;
@@ -427,12 +672,14 @@ fn expected_delay(slots: &[Slot], floor: RoundNumber, top: RoundNumber) -> Scale
     let mut touched: Vec<u32> = Vec::new();
     let mut below: Vec<Scaled> = vec![ONE; 1 << width];
     let mut current: Vec<Scaled> = vec![0; 1 << width];
+    // `laws[i]` is the law of the state once slots `i..` are read.
+    let mut laws: Vec<Vec<(u32, Scaled)>> = vec![Vec::new(); slots.len() + 1];
+    laws[slots.len()].push((start, ONE));
     for x in floor + 1..=top {
-        // Forward: `laws[i]` is the law of the state once slots `i..` are read.
-        let mut laws: Vec<Vec<(u32, Scaled)>> = vec![Vec::new(); slots.len() + 1];
-        laws[slots.len()] = vec![(start, ONE)];
+        // Forward, top-down.
         for index in (0..slots.len()).rev() {
-            for &(state, probability) in &laws[index + 1] {
+            let (lower, upper) = laws.split_at_mut(index + 1);
+            for &(state, probability) in &upper[0] {
                 let categories = state & mask;
                 for &(event, weight) in &events[index] {
                     let (category, _, commits_below) = event.step(categories, x);
@@ -447,16 +694,20 @@ fn expected_delay(slots: &[Slot], floor: RoundNumber, top: RoundNumber) -> Scale
                     *entry = Some(entry.unwrap_or(0) + mul(probability, weight));
                 }
             }
-            laws[index] = touched
-                .drain(..)
-                .map(|state| (state, scratch[state as usize].take().expect("touched")))
-                .collect();
+            let law = &mut lower[index];
+            law.clear();
+            law.extend(
+                touched
+                    .drain(..)
+                    .map(|state| (state, scratch[state as usize].take().expect("touched"))),
+            );
         }
 
-        // Backward: `below[c]` is the probability that every slot under the
+        // Backward, bottom-up over the rounds below `x` (the others add
+        // nothing): `below[c]` is the probability that every slot under the
         // current round decides below `x`, given look-ahead `c` there.
         below.fill(ONE);
-        for (index, law) in laws.iter().enumerate().take(slots.len()) {
+        for (index, law) in laws.iter().enumerate().take((x - floor) as usize) {
             if index > 0 {
                 for &(state, _) in law {
                     let categories = state & mask;
@@ -471,55 +722,40 @@ fn expected_delay(slots: &[Slot], floor: RoundNumber, top: RoundNumber) -> Scale
                 }
                 std::mem::swap(&mut below, &mut current);
             }
-            if floor + (index as RoundNumber) < x {
-                let output_below: Scaled = law
-                    .iter()
-                    .filter(|(state, _)| state & flag != 0)
-                    .map(|&(state, probability)| mul(probability, below[(state & mask) as usize]))
-                    .sum();
-                total += ONE - output_below;
-            }
+            let output_below: Scaled = law
+                .iter()
+                .filter(|(state, _)| state & flag != 0)
+                .map(|&(state, probability)| mul(probability, below[(state & mask) as usize]))
+                .sum();
+            total += ONE - output_below;
         }
     }
     total
 }
 
-/// Classify one candidate leader of one slot: direct commit, direct skip, or
-/// undecided (left to the anchor), with or without the indirect threshold.
+/// Classify one candidate leader of the table's target round: direct commit,
+/// direct skip, or undecided (left to the anchor), with or without the
+/// indirect threshold.
 fn classify_candidate(
     window: &Window,
     params: &ReplayParams,
+    links: &WindowLinks,
+    table: &SupportTable,
     author: Authority,
-    round: RoundNumber,
     voting_round: RoundNumber,
     decision_round: RoundNumber,
 ) -> Resolution {
-    // Deterministic representative among equivocating leader blocks (min
-    // digest); a Byzantine window must never panic here.
-    let leader_block = window
-        .blocks_at(round)
-        .iter()
-        .filter(|block| block.author() == author)
-        .min_by_key(|block| block.reference().digest);
-
-    let support = window.support_map(author, round, decision_round);
-    let leader_reference = leader_block.map(|block| *block.reference());
-
     // Blames: voting-round window blocks supporting no block of this slot.
     let mut blames = StakeAggregator::new(params.direct_skip_quorum);
-    let mut blame_quorum = false;
-    for block in window.blocks_at(voting_round) {
-        if !support.contains_key(block.reference()) && blames.add(block.author(), &params.committee)
+    for (index, block) in window.blocks_at(voting_round).iter().enumerate() {
+        if table.supported(voting_round, index, author) == NONE
+            && blames.add(block.author(), &params.committee)
         {
-            blame_quorum = true;
-            break;
+            return Resolution::Skip;
         }
     }
-    if blame_quorum {
-        return Resolution::Skip;
-    }
 
-    let Some(leader_reference) = leader_reference else {
+    let Some(leader_index) = window.leader_index(author, table.target) else {
         // No block and no blame quorum in the window: undecided, and the
         // anchor's commit is inherited.
         return Resolution::CertifiedUndecided;
@@ -529,8 +765,10 @@ fn classify_candidate(
         certificate_evidence(
             window,
             params,
-            &support,
-            leader_reference,
+            links,
+            table,
+            author,
+            leader_index,
             voting_round,
             decision_round,
             quorum,
@@ -546,85 +784,40 @@ fn classify_candidate(
     }
 }
 
-/// Whether the window holds a `quorum` of certificate evidence for
-/// `leader_reference` at the decision round: votes (merged certificates) or
-/// blocks carrying a `certificate_quorum` of votes.
+/// Whether the window holds a `quorum` of certificate evidence for the
+/// target-round block `leader_index` of `author` at the decision round: votes
+/// (merged certificates) or blocks carrying a `certificate_quorum` of votes.
+#[allow(clippy::too_many_arguments)]
 fn certificate_evidence(
     window: &Window,
     params: &ReplayParams,
-    support: &HashMap<BlockReference, BlockReference>,
-    leader_reference: BlockReference,
+    links: &WindowLinks,
+    table: &SupportTable,
+    author: Authority,
+    leader_index: u32,
     voting_round: RoundNumber,
     decision_round: RoundNumber,
     quorum: u64,
 ) -> bool {
-    let is_vote = |block: &Data<Block>| support.get(block.reference()) == Some(&leader_reference);
+    let blocks = window.blocks_at(decision_round);
     if params.merged_certificates {
         let mut votes = StakeAggregator::new(quorum);
-        window
-            .blocks_at(decision_round)
-            .iter()
-            .any(|block| is_vote(block) && votes.add(block.author(), &params.committee))
+        blocks.iter().enumerate().any(|(index, block)| {
+            table.supported(decision_round, index, author) == leader_index
+                && votes.add(block.author(), &params.committee)
+        })
     } else {
         let mut carriers = StakeAggregator::new(quorum);
-        window.blocks_at(decision_round).iter().any(|block| {
+        blocks.iter().enumerate().any(|(index, block)| {
             let mut votes = StakeAggregator::new(params.certificate_quorum);
-            let carries = block.includes().iter().any(|include| {
-                include.round() == voting_round
-                    && support.get(include) == Some(&leader_reference)
-                    && votes.add(include.authority, &params.committee)
+            let carries = links.of(decision_round, index).iter().any(|link| {
+                link.round(window.floor) == voting_round
+                    && table.supported(voting_round, link.index as usize, author) == leader_index
+                    && votes.add(link.author(), &params.committee)
             });
             carries && carriers.add(block.author(), &params.committee)
         })
     }
-}
-
-/// Probe the canaried sync slots of candidate `period`: those rounds carried
-/// the execution-side leader wait, so their direct-commit evidence is honest.
-/// Returns `(succeeded, total)` probes, or `None` when the window holds no
-/// probe for this candidate (no canary, or every canaried round lands on the
-/// candidate's async slots).
-fn probe_rate(window: &Window, params: &ReplayParams, period: NonZeroU64) -> Option<(u128, u128)> {
-    let n = params.committee.len() as u64;
-    let mut succeeded: u128 = 0;
-    let mut total: u128 = 0;
-    for round in window.floor..=window.top {
-        if round.is_multiple_of(period.get()) || !params.is_canaried(round) {
-            continue;
-        }
-        let decision_round = round + params.sync_wave_length - 1;
-        if decision_round > window.top {
-            continue;
-        }
-        let voting_round = if params.merged_certificates {
-            decision_round
-        } else {
-            decision_round - 1
-        };
-        let author = Authority::new(round % n);
-        let support = window.support_map(author, round, decision_round);
-        let leader_reference = window
-            .blocks_at(round)
-            .iter()
-            .filter(|block| block.author() == author)
-            .min_by_key(|block| block.reference().digest)
-            .map(|block| *block.reference());
-        total += 1;
-        if let Some(leader_reference) = leader_reference
-            && certificate_evidence(
-                window,
-                params,
-                &support,
-                leader_reference,
-                voting_round,
-                decision_round,
-                params.direct_commit_quorum,
-            )
-        {
-            succeeded += 1;
-        }
-    }
-    (total > 0).then_some((succeeded, total))
 }
 
 /// Score every candidate period (powers of two up to `max_period`) and pick
@@ -642,13 +835,15 @@ pub fn choose_period(
             .filter(|p| *p <= max_period)
     });
 
+    let classes = classify_window(window, params);
     let mut best: Option<(Scaled, NonZeroU64)> = None;
     let mut current_score: Option<Scaled> = None;
     for candidate in candidates {
-        let score = replay(window, params, candidate);
+        let score = period_score(window, params, &classes, candidate);
         tracing::debug!(
-            "replay window top {} candidate {candidate} score {score}",
-            window.top
+            "replay window top {} candidate {candidate} score {:.3} rounds",
+            window.top,
+            score as f64 / ONE as f64
         );
         if candidate == current {
             current_score = Some(score);
@@ -682,17 +877,23 @@ mod tests {
 
     use dag::{
         authority::Authority,
-        block::{BlockReference, RoundNumber},
+        block::{Block, BlockReference, RoundNumber},
         committee::Committee,
+        crypto::BlockDigest,
         storage::Storage,
-        test_util::{build_dag, build_dag_layer, committee, drop_leader},
+        test_util::{build_dag, build_dag_layer, committee, drop_leader, insert_test_block},
     };
 
     use super::{
-        ONE, ReplayParams, Resolution, Slot, Window, choose_period, classify_slots, collect_window,
-        expected_delay, mul, replay, resolution_law,
+        ONE, ReplayParams, Resolution, Slot, Window, choose_period, classify_window,
+        collect_window, expected_delay, mul, period_score, replay, resolution_law, slots,
     };
     use crate::protocol::{AdaptiveConfig, ConsensusProtocol, SteelheadPair};
+
+    /// The slots of the window under `period`.
+    fn window_slots(window: &Window, params: &ReplayParams, period: NonZeroU64) -> Vec<Slot> {
+        slots(window, params, &classify_window(window, params), period)
+    }
 
     const INTERVAL: u64 = 32;
     const MAX_PERIOD: u64 = 8;
@@ -862,21 +1063,20 @@ mod tests {
         let mut storage = Storage::new_for_test(&committee);
         let round_3 = build_dag(&committee, &mut storage, None, 3);
 
-        // Authority 2 equivocates at round 4 (two blocks, distinct parents);
-        // every round-5 block references both. (Authority 0 is the storage's
-        // own authority, whose store rejects duplicate rounds.)
+        // Authority 2 equivocates at round 4 (two blocks, distinct parents and
+        // digests); every round-5 block references both. (Authority 0 is the
+        // storage's own authority, whose store rejects duplicate rounds.)
         let equivocator = Authority::new(2);
-        let mut connections = vec![
-            (equivocator, round_3.clone()),
-            (equivocator, drop_leader(&round_3, Authority::new(1))),
-        ];
-        connections.extend(
+        let mut round_4 = build_dag_layer(
             committee
                 .authorities()
-                .filter(|authority| *authority != equivocator)
-                .map(|authority| (authority, round_3.clone())),
+                .map(|authority| (authority, round_3.clone()))
+                .collect(),
+            &mut storage,
         );
-        let round_4 = build_dag_layer(connections, &mut storage);
+        let twin = Block::new_for_test(equivocator, 4, drop_leader(&round_3, Authority::new(1)))
+            .with_digest(BlockDigest::from([7; 32]));
+        round_4.push(insert_test_block(twin, &mut storage));
         let round_5 = build_dag_layer(
             committee
                 .authorities()
@@ -1049,7 +1249,7 @@ mod tests {
         let window = collect_window(storage.block_reader(), &anchor, 16);
         let params = steelhead_params(&committee, SteelheadPair::BlueBottle, 3, 16, 4, 0);
 
-        let slots = classify_slots(&window, &params, period(4));
+        let slots = window_slots(&window, &params, period(4));
         let Slot::Open { outcomes, .. } = &slots[(5 - window.floor) as usize] else {
             panic!("round 5 decides inside the window");
         };
@@ -1271,29 +1471,517 @@ mod tests {
             }
         }
 
-        let committee = committee(4);
-        for trial in 0..100 {
+        // Realizable windows. At n = 4 without fractional probe rates (canary 0
+        // or 1) the weights are dyadic and the match is exact; n = 7 and probe
+        // rates are not, so those compare within a few truncations (a wrong
+        // outcome of probability ≥ 4^-R would move the score by far more).
+        const TOLERANCE: u128 = 1 << 24;
+        for trial in 0..120 {
+            let committee = committee([4, 7][trial % 2]);
             let mut storage = Storage::new_for_test(&committee);
             let depth = 11 + rng.below(8);
             let top = build_random_dag(&committee, &mut storage, depth, &mut rng);
             let anchor = top[rng.below(top.len() as u64) as usize];
             let anchor = storage.block_reader().get_block(anchor).expect("anchor");
             let window = collect_window(storage.block_reader(), &anchor, 10);
-            let async_wave_length = [4, 5][trial % 2];
-            let canary = rng.below(2);
+            let async_wave_length = [4, 5][trial / 2 % 2];
+            let canary = rng.below(4);
             let pair = SteelheadPair::MysticetiMahiMahi;
             let params = steelhead_params(&committee, pair, async_wave_length, 10, 4, canary);
             for candidate in [1, 2, 4] {
-                let slots = classify_slots(&window, &params, period(candidate));
+                let slots = window_slots(&window, &params, period(candidate));
                 let Some(expected) = brute_force(&slots, window.floor, window.top, 1 << 16) else {
                     continue;
                 };
-                assert_eq!(replay(&window, &params, period(candidate)), expected);
+                let score = replay(&window, &params, period(candidate));
+                let tolerance = if committee.len() == 4 && canary <= 1 {
+                    0
+                } else {
+                    TOLERANCE
+                };
+                assert!(
+                    score.abs_diff(expected) <= tolerance,
+                    "{score} vs {expected}"
+                );
                 compared += 1;
                 undecided += has_undecided(&slots, window.top) as usize;
             }
         }
         assert!(compared >= 500, "compared {compared}");
         assert!(undecided >= 100, "undecided {undecided}");
+    }
+
+    /// A Mysticeti (n=4) sync leader at round 5 with three votes and one
+    /// blame; at the decision round, authority 0's block carries a certificate
+    /// iff `carrier`, the others reference two votes only.
+    fn mysticeti_leader_resolution(carrier: bool) -> Resolution {
+        let committee = committee(4);
+        let mut storage = Storage::new_for_test(&committee);
+        let round_5 = build_dag(&committee, &mut storage, None, 5);
+        let leader = Authority::new(1);
+        let round_6 = build_dag_layer(
+            committee
+                .authorities()
+                .map(|authority| {
+                    let parents = if authority == Authority::new(3) {
+                        drop_leader(&round_5, leader)
+                    } else {
+                        round_5.clone()
+                    };
+                    (authority, parents)
+                })
+                .collect(),
+            &mut storage,
+        );
+        let two_votes = vec![round_6[0], round_6[1], round_6[3]];
+        let round_7 = build_dag_layer(
+            committee
+                .authorities()
+                .map(|authority| {
+                    let parents = if carrier && authority == Authority::new(0) {
+                        round_6.clone()
+                    } else {
+                        two_votes.clone()
+                    };
+                    (authority, parents)
+                })
+                .collect(),
+            &mut storage,
+        );
+        let top = build_dag(&committee, &mut storage, Some(round_7), 12);
+        let anchor = storage.block_reader().get_block(top[0]).expect("anchor");
+        let window = collect_window(storage.block_reader(), &anchor, 16);
+        let pair = SteelheadPair::MysticetiMahiMahi;
+        let params = steelhead_params(&committee, pair, 5, 16, 8, 0);
+
+        let slots = window_slots(&window, &params, period(8));
+        let Slot::Open { outcomes, .. } = &slots[(5 - window.floor) as usize] else {
+            panic!("round 5 decides inside the window");
+        };
+        let [(resolution, probability)] = outcomes[..] else {
+            panic!("a known leader resolves one way: {outcomes:?}");
+        };
+        assert_eq!(probability, ONE);
+        resolution
+    }
+
+    /// Unmerged certificates: one anchor-linked certificate leaves the leader
+    /// to its anchor as certified; a direct commit needs a quorum of them.
+    #[test]
+    fn mysticeti_indirect_rule_needs_one_certificate() {
+        assert_eq!(
+            mysticeti_leader_resolution(true),
+            Resolution::CertifiedUndecided
+        );
+        assert_eq!(mysticeti_leader_resolution(false), Resolution::Undecided);
+    }
+
+    /// A random DAG with real equivocation (distinct digests, never by the
+    /// storage's own authority 0), shuffled includes, and includes reaching
+    /// two rounds back.
+    fn build_equivocating_dag(
+        committee: &Arc<Committee>,
+        storage: &mut Storage,
+        depth: RoundNumber,
+        rng: &mut Xorshift,
+    ) -> Vec<BlockReference> {
+        let mut layers = vec![build_dag(committee, storage, None, 0)];
+        for round in 1..=depth {
+            let previous = &layers[layers.len() - 1];
+            let mut layer = Vec::new();
+            for authority in committee.authorities() {
+                let mut parents: Vec<_> = previous
+                    .iter()
+                    .copied()
+                    .filter(|_| rng.below(4) != 0)
+                    .collect();
+                if parents.is_empty() {
+                    parents.push(previous[0]);
+                }
+                if round >= 2 && rng.below(3) == 0 {
+                    let older = &layers[layers.len() - 2];
+                    parents.push(older[rng.below(older.len() as u64) as usize]);
+                }
+                for index in (1..parents.len()).rev() {
+                    parents.swap(index, rng.below(index as u64 + 1) as usize);
+                }
+                let block = Block::new_for_test(authority, round, parents.clone());
+                layer.push(insert_test_block(block, storage));
+                if authority != Authority::new(0) && rng.below(5) == 0 {
+                    parents.rotate_left(1);
+                    parents.truncate(parents.len().max(2) - 1);
+                    let digest = BlockDigest::from([(rng.below(250) + 1) as u8; 32]);
+                    let twin = Block::new_for_test(authority, round, parents).with_digest(digest);
+                    layer.push(insert_test_block(twin, storage));
+                }
+            }
+            layers.push(layer);
+        }
+        layers.pop().expect("depth layers")
+    }
+
+    /// The support tables classify every window exactly as the per-author
+    /// support maps did, equivocation and probes included, and every period
+    /// scores bit-identically.
+    #[test]
+    fn window_classes_match_the_reference() {
+        let mut rng = Xorshift(0x2545_f491_4f6c_dd1d);
+        let mut compared = 0;
+        for trial in 0..80 {
+            let committee = committee([4, 7][trial % 2]);
+            let mut storage = Storage::new_for_test(&committee);
+            let depth = 14 + rng.below(8);
+            let top = build_equivocating_dag(&committee, &mut storage, depth, &mut rng);
+            let anchor = top[rng.below(top.len() as u64) as usize];
+            let anchor = storage.block_reader().get_block(anchor).expect("anchor");
+            let window = collect_window(storage.block_reader(), &anchor, 16);
+            let (pair, async_wave_length) = if trial / 2 % 2 == 0 {
+                (SteelheadPair::MysticetiMahiMahi, [4, 5][trial / 4 % 2])
+            } else {
+                (SteelheadPair::BlueBottle, 3)
+            };
+            let canary = rng.below(6);
+            let params = steelhead_params(&committee, pair, async_wave_length, 16, 8, canary);
+            let classes = classify_window(&window, &params);
+            for candidate in [1, 2, 4, 8] {
+                let expected = reference::classify_slots(&window, &params, period(candidate));
+                assert_eq!(
+                    slots(&window, &params, &classes, period(candidate)),
+                    expected,
+                    "trial {trial} period {candidate}"
+                );
+                assert_eq!(
+                    period_score(&window, &params, &classes, period(candidate)),
+                    reference::expected_delay(&expected, window.floor, window.top),
+                    "trial {trial} period {candidate}"
+                );
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 320);
+    }
+
+    /// The replay before the support tables, verbatim: one support map per
+    /// candidate, and the DP reallocating its laws per threshold.
+    mod reference {
+        use std::{collections::HashMap, num::NonZeroU64};
+
+        use dag::{
+            authority::Authority,
+            block::{Block, BlockReference, RoundNumber},
+            committee::StakeAggregator,
+            data::Data,
+        };
+
+        use super::super::{
+            ABSENT, ONE, ReplayParams, Resolution, Scaled, Slot, Window, mul, resolution_law,
+            slot_events,
+        };
+
+        pub fn expected_delay(slots: &[Slot], floor: RoundNumber, top: RoundNumber) -> Scaled {
+            let events: Vec<_> = slots.iter().map(|slot| slot_events(slot, top)).collect();
+            let lookahead = slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    Slot::Open { wave_length, .. } => Some(*wave_length as u32),
+                    Slot::Clipped => None,
+                })
+                .max()
+                .unwrap_or(1);
+            let width = 2 * lookahead;
+            let mask = (1 << width) - 1;
+            let flag = 1 << width;
+            let start = (0..lookahead).fold(0, |categories, _| (categories << 2) | ABSENT);
+
+            let mut total: Scaled = 0;
+            let mut scratch: Vec<Option<Scaled>> = vec![None; 1 << (width + 1)];
+            let mut touched: Vec<u32> = Vec::new();
+            let mut below: Vec<Scaled> = vec![ONE; 1 << width];
+            let mut current: Vec<Scaled> = vec![0; 1 << width];
+            for x in floor + 1..=top {
+                let mut laws: Vec<Vec<(u32, Scaled)>> = vec![Vec::new(); slots.len() + 1];
+                laws[slots.len()] = vec![(start, ONE)];
+                for index in (0..slots.len()).rev() {
+                    for &(state, probability) in &laws[index + 1] {
+                        let categories = state & mask;
+                        for &(event, weight) in &events[index] {
+                            let (category, _, commits_below) = event.step(categories, x);
+                            let mut next = ((categories << 2) & mask) | category | (state & flag);
+                            if commits_below {
+                                next |= flag;
+                            }
+                            let entry = &mut scratch[next as usize];
+                            if entry.is_none() {
+                                touched.push(next);
+                            }
+                            *entry = Some(entry.unwrap_or(0) + mul(probability, weight));
+                        }
+                    }
+                    laws[index] = touched
+                        .drain(..)
+                        .map(|state| (state, scratch[state as usize].take().expect("touched")))
+                        .collect();
+                }
+
+                below.fill(ONE);
+                for (index, law) in laws.iter().enumerate().take(slots.len()) {
+                    if index > 0 {
+                        for &(state, _) in law {
+                            let categories = state & mask;
+                            current[categories as usize] = events[index - 1]
+                                .iter()
+                                .filter_map(|&(event, weight)| {
+                                    let (category, decided_below, _) = event.step(categories, x);
+                                    let shifted = ((categories << 2) & mask) | category;
+                                    decided_below.then(|| mul(weight, below[shifted as usize]))
+                                })
+                                .sum();
+                        }
+                        std::mem::swap(&mut below, &mut current);
+                    }
+                    if floor + (index as RoundNumber) < x {
+                        let output_below: Scaled = law
+                            .iter()
+                            .filter(|(state, _)| state & flag != 0)
+                            .map(|&(state, probability)| {
+                                mul(probability, below[(state & mask) as usize])
+                            })
+                            .sum();
+                        total += ONE - output_below;
+                    }
+                }
+            }
+            total
+        }
+
+        /// First-seen support within the window: for each window block at rounds
+        /// `target_round..=span_top`, which block of `(author, target_round)` it
+        /// supports, mirroring the committer's DFS order via a bottom-up pass.
+        fn support_map(
+            window: &Window,
+            author: Authority,
+            target_round: RoundNumber,
+            span_top: RoundNumber,
+        ) -> HashMap<BlockReference, BlockReference> {
+            let mut support: HashMap<BlockReference, BlockReference> = HashMap::new();
+            for round in target_round..=span_top.min(window.top) {
+                for block in window.blocks_at(round) {
+                    let own = *block.reference();
+                    if round == target_round {
+                        if block.author() == author {
+                            support.insert(own, own);
+                        }
+                        continue;
+                    }
+                    for include in block.includes() {
+                        if include.round() < target_round {
+                            continue;
+                        }
+                        if include.author_round() == (author, target_round) {
+                            support.insert(own, *include);
+                            break;
+                        }
+                        if let Some(supported) = support.get(include) {
+                            support.insert(own, *supported);
+                            break;
+                        }
+                    }
+                }
+            }
+            support
+        }
+
+        fn classify_candidate(
+            window: &Window,
+            params: &ReplayParams,
+            author: Authority,
+            round: RoundNumber,
+            voting_round: RoundNumber,
+            decision_round: RoundNumber,
+        ) -> Resolution {
+            let leader_block = window
+                .blocks_at(round)
+                .iter()
+                .filter(|block| block.author() == author)
+                .min_by_key(|block| block.reference().digest);
+
+            let support = support_map(window, author, round, decision_round);
+            let leader_reference = leader_block.map(|block| *block.reference());
+
+            let mut blames = StakeAggregator::new(params.direct_skip_quorum);
+            let mut blame_quorum = false;
+            for block in window.blocks_at(voting_round) {
+                if !support.contains_key(block.reference())
+                    && blames.add(block.author(), &params.committee)
+                {
+                    blame_quorum = true;
+                    break;
+                }
+            }
+            if blame_quorum {
+                return Resolution::Skip;
+            }
+
+            let Some(leader_reference) = leader_reference else {
+                return Resolution::CertifiedUndecided;
+            };
+
+            let evidence = |quorum| {
+                certificate_evidence(
+                    window,
+                    params,
+                    &support,
+                    leader_reference,
+                    voting_round,
+                    decision_round,
+                    quorum,
+                )
+            };
+            if evidence(params.direct_commit_quorum) {
+                Resolution::Commit
+            } else if evidence(params.anchor_link_size) {
+                Resolution::CertifiedUndecided
+            } else {
+                Resolution::Undecided
+            }
+        }
+
+        fn certificate_evidence(
+            window: &Window,
+            params: &ReplayParams,
+            support: &HashMap<BlockReference, BlockReference>,
+            leader_reference: BlockReference,
+            voting_round: RoundNumber,
+            decision_round: RoundNumber,
+            quorum: u64,
+        ) -> bool {
+            let is_vote =
+                |block: &Data<Block>| support.get(block.reference()) == Some(&leader_reference);
+            if params.merged_certificates {
+                let mut votes = StakeAggregator::new(quorum);
+                window
+                    .blocks_at(decision_round)
+                    .iter()
+                    .any(|block| is_vote(block) && votes.add(block.author(), &params.committee))
+            } else {
+                let mut carriers = StakeAggregator::new(quorum);
+                window.blocks_at(decision_round).iter().any(|block| {
+                    let mut votes = StakeAggregator::new(params.certificate_quorum);
+                    let carries = block.includes().iter().any(|include| {
+                        include.round() == voting_round
+                            && support.get(include) == Some(&leader_reference)
+                            && votes.add(include.authority, &params.committee)
+                    });
+                    carries && carriers.add(block.author(), &params.committee)
+                })
+            }
+        }
+
+        fn probe_rate(
+            window: &Window,
+            params: &ReplayParams,
+            period: NonZeroU64,
+        ) -> Option<(u128, u128)> {
+            let n = params.committee.len() as u64;
+            let mut succeeded: u128 = 0;
+            let mut total: u128 = 0;
+            for round in window.floor..=window.top {
+                if round.is_multiple_of(period.get()) || !params.is_canaried(round) {
+                    continue;
+                }
+                let decision_round = round + params.sync_wave_length - 1;
+                if decision_round > window.top {
+                    continue;
+                }
+                let voting_round = if params.merged_certificates {
+                    decision_round
+                } else {
+                    decision_round - 1
+                };
+                let author = Authority::new(round % n);
+                let support = support_map(window, author, round, decision_round);
+                let leader_reference = window
+                    .blocks_at(round)
+                    .iter()
+                    .filter(|block| block.author() == author)
+                    .min_by_key(|block| block.reference().digest)
+                    .map(|block| *block.reference());
+                total += 1;
+                if let Some(leader_reference) = leader_reference
+                    && certificate_evidence(
+                        window,
+                        params,
+                        &support,
+                        leader_reference,
+                        voting_round,
+                        decision_round,
+                        params.direct_commit_quorum,
+                    )
+                {
+                    succeeded += 1;
+                }
+            }
+            (total > 0).then_some((succeeded, total))
+        }
+
+        pub fn classify_slots(
+            window: &Window,
+            params: &ReplayParams,
+            period: NonZeroU64,
+        ) -> Vec<Slot> {
+            let probes = probe_rate(window, params, period);
+            (window.floor..=window.top)
+                .map(|round| {
+                    let is_async = round.is_multiple_of(period.get());
+                    let wave_length = if is_async {
+                        params.async_wave_length
+                    } else {
+                        params.sync_wave_length
+                    };
+                    let decision_round = round + wave_length - 1;
+                    if decision_round > window.top {
+                        return Slot::Clipped;
+                    }
+                    let voting_round = if params.merged_certificates {
+                        decision_round
+                    } else {
+                        decision_round - 1
+                    };
+
+                    let outcomes = if !is_async
+                        && !params.is_canaried(round)
+                        && let Some((succeeded, total)) = probes
+                    {
+                        resolution_law([succeeded, total - succeeded, 0, 0], total)
+                    } else {
+                        let candidates: Vec<Authority> = if is_async {
+                            params.committee.authorities().collect()
+                        } else {
+                            vec![Authority::new(round % params.committee.len() as u64)]
+                        };
+                        let total = candidates.len() as u128;
+                        let mut counts = [0; 4];
+                        for author in candidates {
+                            let resolution = classify_candidate(
+                                window,
+                                params,
+                                author,
+                                round,
+                                voting_round,
+                                decision_round,
+                            );
+                            counts[resolution as usize] += 1;
+                        }
+                        resolution_law(counts, total)
+                    };
+                    Slot::Open {
+                        wave_length,
+                        decision_round,
+                        skip_round: voting_round,
+                        outcomes,
+                    }
+                })
+                .collect()
+        }
     }
 }

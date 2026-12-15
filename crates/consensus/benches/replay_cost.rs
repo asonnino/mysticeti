@@ -44,8 +44,8 @@ fn replay_params(committee: &Arc<Committee>, interval: u64, max_period: u64) -> 
 }
 
 /// The targeted-delay attack shape: every round's blocks exclude the previous
-/// round's round-robin leader, so replayed sync slots exercise the expensive
-/// blame/skip paths (the case the memoized support maps exist for).
+/// round's round-robin leader, so replayed sync slots exercise the blame/skip
+/// paths.
 fn build_starved_dag(
     committee: &Arc<Committee>,
     storage: &mut Storage,
