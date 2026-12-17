@@ -3,7 +3,8 @@
 
 use std::{
     borrow::Borrow,
-    collections::HashSet,
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::{self, Display},
     sync::Arc,
 };
@@ -44,7 +45,12 @@ pub(crate) struct BaseCommitter {
     coin_leaders: bool,
     /// Causally closed block set the round queries are restricted to; `None` reads the DAG.
     view: Option<Arc<HashSet<BlockReference>>>,
+    /// Cached [`Self::find_support`] results by slot round; a block's causal past never changes.
+    support_cache: RefCell<SupportCache>,
 }
+
+type SupportCache =
+    BTreeMap<RoundNumber, HashMap<(Authority, BlockReference), Option<BlockReference>>>;
 
 impl BaseCommitter {
     pub(crate) fn new(
@@ -72,6 +78,7 @@ impl BaseCommitter {
             leader_offset,
             coin_leaders: !protocol.leader_wait,
             view: None,
+            support_cache: RefCell::default(),
         }
     }
 
@@ -90,6 +97,7 @@ impl BaseCommitter {
             leader_offset: self.leader_offset,
             coin_leaders: self.coin_leaders,
             view: Some(view),
+            support_cache: RefCell::default(),
         }
     }
 
@@ -188,6 +196,30 @@ impl BaseCommitter {
         if from.round() < round {
             return None;
         }
+        let key = (author, *from.reference());
+        let cached = self
+            .support_cache
+            .borrow()
+            .get(&round)
+            .and_then(|slots| slots.get(&key).copied());
+        if let Some(support) = cached {
+            return support;
+        }
+        let support = self.search_support((author, round), from);
+        self.support_cache
+            .borrow_mut()
+            .entry(round)
+            .or_default()
+            .insert(key, support);
+        support
+    }
+
+    /// The uncached depth-first search behind [`Self::find_support`].
+    fn search_support(
+        &self,
+        (author, round): (Authority, RoundNumber),
+        from: &Data<Block>,
+    ) -> Option<BlockReference> {
         for include in from.includes() {
             // Weak links may point to blocks with lower round numbers than strong links.
             if include.round() < round {
@@ -205,6 +237,16 @@ impl BaseCommitter {
             }
         }
         None
+    }
+
+    /// Drop the cached supports of slots below `round`.
+    pub(crate) fn prune_support_cache(&self, round: RoundNumber) {
+        let mut cache = self.support_cache.borrow_mut();
+        while let Some(entry) = cache.first_entry()
+            && *entry.key() < round
+        {
+            entry.remove();
+        }
     }
 
     /// Check whether the specified block (`potential_certificate`) is a vote for

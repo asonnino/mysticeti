@@ -532,6 +532,9 @@ impl Committer {
             None => highest_known_round,
         };
         let last_decided_round = last_decided.map(|(round, _)| round).unwrap_or(0);
+        for committer in &self.base_committers {
+            committer.prune_support_cache(last_decided_round);
+        }
 
         // Try to decide as many leaders as possible, starting with the highest
         // evaluable round.
