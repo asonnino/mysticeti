@@ -90,7 +90,7 @@ struct SimulationState {
 }
 
 enum ReplicaSlot {
-    Running(ReplicaHandle<SimulatorContext>),
+    Running(Box<ReplicaHandle<SimulatorContext>>),
     Crashed(Box<Syncer<SimulatorContext, Committer>>),
 }
 
@@ -232,7 +232,7 @@ impl SimulationState {
         let replicas = Arc::new(Mutex::new(
             replicas
                 .into_iter()
-                .map(|handle| Some(ReplicaSlot::Running(handle)))
+                .map(|handle| Some(ReplicaSlot::Running(Box::new(handle))))
                 .collect::<Vec<_>>(),
         ));
         let crash_tasks = Self::spawn_crash_tasks(&config, &replicas);

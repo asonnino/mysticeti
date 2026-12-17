@@ -19,6 +19,8 @@ pub enum FaultsType {
         max_faults: usize,
         interval: Duration,
     },
+    /// Permanently crash one node, by its index (authority), `at` after the run starts.
+    CrashNode { node: usize, at: Duration },
 }
 
 impl Default for FaultsType {
@@ -35,6 +37,7 @@ impl Debug for FaultsType {
                 max_faults,
                 interval,
             } => write!(f, "{max_faults}-{}cr", interval.as_secs()),
+            Self::CrashNode { node, at } => write!(f, "node{node}-at{}s", at.as_secs()),
         }
     }
 }
@@ -53,17 +56,19 @@ impl Display for FaultsType {
                 max_faults,
                 interval,
             } => write!(f, "{max_faults} crash-recovery, {}s", interval.as_secs()),
+            Self::CrashNode { node, at } => write!(f, "node {node} crashed at {}s", at.as_secs()),
         }
     }
 }
 
 impl FaultsType {
     /// The interval between crashes. If the type is `Permanent`, the interval is 1s
-    /// to crash the nodes as fast as possible.
+    /// to crash the nodes as fast as possible; a `CrashNode` fires once, at its first tick.
     pub fn crash_interval(&self) -> Duration {
         match self {
             Self::Permanent { .. } => Duration::from_secs(1),
             Self::CrashRecovery { interval, .. } => *interval,
+            Self::CrashNode { at, .. } => *at,
         }
     }
 }
@@ -167,9 +172,17 @@ pub struct CrashRecoverySchedule {
 
 impl CrashRecoverySchedule {
     pub fn new(settings: &Settings, instances: Vec<Instance>) -> Self {
+        // A targeted crash names a node by authority index: keep the node order.
+        let instances = match settings.faults {
+            FaultsType::CrashNode { node, .. } => {
+                assert!(node < instances.len(), "crash target {node} is not a node");
+                instances
+            }
+            _ => settings.crash_order.apply(&settings.regions, instances),
+        };
         Self {
             faults_type: settings.faults.clone(),
-            instances: settings.crash_order.apply(&settings.regions, instances),
+            instances,
             dead: 0,
         }
     }
@@ -210,6 +223,16 @@ impl CrashRecoverySchedule {
                     let to_kill = instances.drain(l..h);
                     self.dead += h - l;
                     CrashRecoveryAction::kill(to_kill)
+                }
+            }
+
+            // Crash the targeted node once; it never recovers.
+            FaultsType::CrashNode { node, .. } => {
+                if self.dead == 0 {
+                    self.dead = 1;
+                    CrashRecoveryAction::kill(instances.drain(*node..=*node))
+                } else {
+                    CrashRecoveryAction::no_op()
                 }
             }
         }
@@ -359,5 +382,27 @@ mod faults_tests {
         let mut schedule = CrashRecoverySchedule::new(&settings, instances);
 
         assert_eq!(schedule.update().killed_ids(), ["0", "1", "2"]);
+    }
+
+    #[test]
+    fn crash_node_kills_the_target_once_and_ignores_crash_order() {
+        let settings = Settings {
+            faults: FaultsType::CrashNode {
+                node: 4,
+                at: Duration::from_secs(300),
+            },
+            crash_order: CrashOrder::RegionOrder,
+            regions: REGIONS.map(String::from).to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(settings.faults.crash_interval(), Duration::from_secs(300));
+        let instances = Instance::new_for_test_round_robin(&REGIONS, 12);
+        let mut schedule = CrashRecoverySchedule::new(&settings, instances);
+
+        assert_eq!(schedule.update().killed_ids(), ["4"]);
+        for _ in 0..3 {
+            let action = schedule.update();
+            assert!(action.kill.is_empty() && action.boot.is_empty());
+        }
     }
 }

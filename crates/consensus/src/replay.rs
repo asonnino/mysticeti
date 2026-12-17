@@ -46,7 +46,7 @@ use dag::{
     storage::BlockReader,
 };
 
-use crate::protocol::Protocol;
+use crate::{leader::LeaderElector, protocol::Protocol};
 
 /// The committed window: the anchor's causal history over the last
 /// `interval` rounds, indexed per round. Collected once; the replay never
@@ -76,11 +76,14 @@ pub struct ReplayParams {
     /// manufactured sync evidence, so the replay probes those and
     /// extrapolates to the rest (see [`choose_period`]).
     pub canary: Option<NonZeroU64>,
+    /// The sync rule's leader schedule (round-robin, or a fixed leader).
+    pub leader_elector: LeaderElector,
 }
 
 impl ReplayParams {
     pub fn from_protocol(protocol: &Protocol, committee: Arc<Committee>) -> Option<Self> {
         let schedule = protocol.steelhead?;
+        let committee_len = committee.len();
         Some(Self {
             committee,
             direct_commit_quorum: protocol.direct_commit_quorum,
@@ -91,6 +94,7 @@ impl ReplayParams {
             sync_wave_length: schedule.sync_wave_length,
             async_wave_length: schedule.async_wave_length,
             canary: schedule.canary,
+            leader_elector: LeaderElector::new(committee_len),
         })
     }
 
@@ -463,8 +467,8 @@ fn classify_window(window: &Window, params: &ReplayParams) -> Vec<RoundClasses> 
             let (voting_round, decision_round) =
                 slot_rounds(params, round, params.sync_wave_length);
             if decision_round <= window.top {
-                // Known leader, offset 0: the round-robin schedule.
-                let leader = Authority::new(round % committee_size as u64);
+                // Known leader, offset 0: the sync rule's schedule.
+                let leader = params.leader_elector.elect_leader(round);
                 classes.sync_leader = Some(classify_candidate(
                     window,
                     params,
@@ -848,7 +852,6 @@ fn certificate_evidence(
 /// Debug only: per round, the sync leader's class, its block's presence, the
 /// window's block count, and the canary probes.
 fn log_window_classes(window: &Window, params: &ReplayParams, classes: &[RoundClasses]) {
-    let committee_size = params.committee.len() as u64;
     let mut counts = [0; RESOLUTIONS.len()];
     let mut sync_classes = String::new();
     let mut leaders = String::new();
@@ -862,7 +865,7 @@ fn log_window_classes(window: &Window, params: &ReplayParams, classes: &[RoundCl
             }
             None => '.',
         });
-        let leader = Authority::new(round % committee_size);
+        let leader = params.leader_elector.elect_leader(round);
         leaders.push(match window.leader_index(leader, round) {
             Some(_) => 'L',
             None => '-',

@@ -283,6 +283,21 @@ impl Committer {
         self
     }
 
+    /// Lead every partially synchronous slot by `leader` (experiments); the coin is unaffected.
+    /// Panics with more than one leader per round, whose offsets would all elect `leader`.
+    pub fn with_fixed_leader(mut self, leader: Authority) -> Self {
+        for committer in &mut self.base_committers {
+            committer.fix_leader(leader);
+        }
+        if let Some(mode) = &mut self.steelhead {
+            mode.leader_elector = mode.leader_elector.with_fixed_leader(leader);
+            if let Some(params) = &mut mode.replay_params {
+                params.leader_elector = params.leader_elector.with_fixed_leader(leader);
+            }
+        }
+        self
+    }
+
     /// Attach the live-period cell shared with the round-timeout task.
     pub fn with_period_cell(mut self, period_cell: Arc<AtomicU64>) -> Self {
         self.period_cell = Some(period_cell);
@@ -807,13 +822,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroUsize;
+    use std::num::{NonZeroU64, NonZeroUsize};
 
-    use dag::{consensus::DagConsensus, storage::Storage, test_util::committee};
+    use dag::{
+        authority::Authority, consensus::DagConsensus, storage::Storage, test_util::committee,
+    };
 
     use crate::{
         committer::Committer,
-        protocol::{FastPath, Protocol},
+        protocol::{ConsensusProtocol, FastPath, Protocol, SteelheadPair},
     };
 
     fn test_protocol(fast_path: Option<FastPath>) -> Protocol {
@@ -868,5 +885,48 @@ mod tests {
         // Wave length 3: leader round 3 → voting round 4, decision round 5.
         assert_eq!(slow_committer.earliest_decision_round_for(3), 5);
         assert_eq!(fast_committer.earliest_decision_round_for(3), 4);
+    }
+
+    /// A fixed leader leads every sync slot; Steelhead's async slots keep the coin.
+    #[test]
+    fn fixed_leader_pins_sync_slots_only() {
+        let committee = committee(4);
+        let storage = Storage::new_for_test(&committee);
+        let leader_count = NonZeroUsize::new(1).unwrap();
+        let fixed = Authority::new(2);
+
+        let mysticeti = ConsensusProtocol::Mysticeti { leader_count };
+        let committer = Committer::new_for_test(&committee, &storage, &mysticeti);
+        let committer = committer.with_fixed_leader(fixed);
+        for round in 1..20 {
+            assert_eq!(committer.leader_at(round, 0), fixed);
+        }
+
+        let steelhead = ConsensusProtocol::Steelhead {
+            pair: SteelheadPair::MysticetiMahiMahi,
+            period: NonZeroU64::new(2),
+            async_wave_length: 5,
+            adaptive: None,
+            canary: NonZeroU64::new(1),
+            leader_count,
+        };
+        let round_robin = Committer::new_for_test(&committee, &storage, &steelhead);
+        let committer = Committer::new_for_test(&committee, &storage, &steelhead);
+        let committer = committer.with_fixed_leader(fixed);
+        let mode = committer.steelhead.as_ref().unwrap();
+        let (mut sync_slots, mut async_slots) = (0, 0);
+        for round in 1..20 {
+            if mode.is_async_round(round) {
+                async_slots += 1;
+                assert_eq!(
+                    committer.leader_at(round, 0),
+                    round_robin.leader_at(round, 0)
+                );
+            } else {
+                sync_slots += 1;
+                assert_eq!(committer.leader_at(round, 0), fixed);
+            }
+        }
+        assert!(sync_slots > 0 && async_slots > 0);
     }
 }

@@ -25,6 +25,10 @@ pub struct ReplicaParameters {
     pub dag: DagParameters,
     #[serde(default)]
     pub consensus: ConsensusProtocol,
+    /// Experiment knob: this authority leads every partially synchronous slot (one leader per
+    /// round); asynchronous slots keep the coin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_leader: Option<Authority>,
 }
 
 impl ImportExport for ReplicaParameters {}

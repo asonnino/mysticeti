@@ -87,7 +87,7 @@ impl BaseCommitter {
         Self {
             committee: self.committee.clone(),
             block_reader: self.block_reader.clone(),
-            leader_elector: LeaderElector::new(self.committee.len()),
+            leader_elector: self.leader_elector,
             direct_commit_quorum: self.direct_commit_quorum,
             direct_skip_quorum: self.direct_skip_quorum,
             certificate_quorum: self.certificate_quorum,
@@ -169,6 +169,15 @@ impl BaseCommitter {
     fn with_fast_path(mut self, fast_path: FastPath) -> Self {
         self.fast_path = Some(fast_path);
         self
+    }
+
+    /// Lead every round-robin slot of this committer by `leader`.
+    pub(crate) fn fix_leader(&mut self, leader: Authority) {
+        assert_eq!(
+            self.leader_offset, 0,
+            "a fixed leader needs one leader per round"
+        );
+        self.leader_elector = self.leader_elector.with_fixed_leader(leader);
     }
 
     /// The leader-elect protocol is offset by `leader_offset` to ensure that different

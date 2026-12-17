@@ -127,6 +127,13 @@ impl Replica {
                 leader.round(),
             ));
         }
+        if let Some(leader) = parameters.fixed_leader
+            && (protocol.leader_count.get() != 1 || leader.index() >= committee.len())
+        {
+            return Err(eyre!(
+                "A fixed leader needs one leader per round and a committee member (got {leader})"
+            ));
+        }
         let crypto = if crypto_disabled || !protocol.require_crypto {
             CryptoEngine::disabled()
         } else {
@@ -178,6 +185,9 @@ impl Replica {
                 .with_metrics(metrics.clone());
         if let Some(cell) = period_cell {
             committer = committer.with_period_cell(cell);
+        }
+        if let Some(leader) = parameters.fixed_leader {
+            committer = committer.with_fixed_leader(leader);
         }
         let core = Core::open(
             block_handler,
