@@ -21,14 +21,17 @@
 //! for a certificate anywhere in the window (the window is the real anchor's
 //! history) instead of within the replayed anchor's own history; a slot never
 //! committed in the window contributes the window top as its commit round
-//! (deferring its rounds' output upward); and un-probed sync slots succeed
-//! independently at the probes' rate. The window's top round holds only the
-//! anchor, so a slot decided at the top is never directly committed.
+//! (deferring its rounds' output upward); and un-probed sync slots on rounds
+//! executed async succeed independently at the probes' rate. The window's top
+//! round holds only the anchor, so a slot decided at the top is never directly
+//! committed.
 //!
 //! The canary leader wait writes the sync rule's evidence into the DAG on
 //! async rounds, so only canaried rounds carry manufactured evidence. The
-//! replay probes a candidate's canaried sync slots exactly and extrapolates
-//! the probes' success rate to its remaining sync slots; probe successes are
+//! replay reads a sync slot exactly where its round executed under the leader
+//! wait (a sync round, or a canaried one); on rounds executed async it probes
+//! the candidate's canaried sync slots and extrapolates the probes' success
+//! rate to its remaining sync slots there; probe successes are
 //! certificates, so an adversary can only suppress them (under-adopting
 //! sync, never over-adopting it). With no probes in the window the replay
 //! falls back to exact whole-window evidence.
@@ -53,6 +56,9 @@ pub struct Window {
     top: RoundNumber,
     /// Blocks per round (index `round - floor`), sorted for determinism.
     rounds: Vec<Vec<Data<Block>>>,
+    /// Per round (index `round - floor`), whether it executed as an async slot
+    /// without the leader wait; all rounds until [`Window::record_execution`].
+    executed_async: Vec<bool>,
 }
 
 /// Everything the replay needs besides the window itself; snapshotted from
@@ -121,10 +127,28 @@ pub fn collect_window(block_reader: &BlockReader, anchor: &Data<Block>, interval
     for round in &mut rounds {
         round.sort_by_key(|block| (block.author(), block.reference().digest));
     }
-    Window { floor, top, rounds }
+    let executed_async = vec![true; rounds.len()];
+    Window {
+        floor,
+        top,
+        rounds,
+        executed_async,
+    }
 }
 
 impl Window {
+    /// Record which rounds executed as async slots without the leader wait,
+    /// from the agreed period schedule; the others carry real sync evidence.
+    pub fn record_execution(&mut self, executed_async: impl Fn(RoundNumber) -> bool) {
+        for (round, entry) in (self.floor..=self.top).zip(&mut self.executed_async) {
+            *entry = executed_async(round);
+        }
+    }
+
+    fn executed_async(&self, round: RoundNumber) -> bool {
+        self.executed_async[(round - self.floor) as usize]
+    }
+
     fn blocks_at(&self, round: RoundNumber) -> &[Data<Block>] {
         if round < self.floor || round > self.top {
             return &[];
@@ -510,12 +534,13 @@ fn slots(
 
             let outcomes = if !is_async
                 && !params.is_canaried(round)
+                && window.executed_async(round)
                 && let Some((succeeded, total)) = probes
             {
-                // Un-probed sync slot: only canaried rounds carry manufactured
-                // evidence, so extrapolate from the probes — commit at the
-                // decision round with the probes' success rate, otherwise a
-                // direct skip.
+                // Un-probed sync slot on a round executed without the leader
+                // wait: only canaried rounds carry manufactured evidence, so
+                // extrapolate from the probes — commit at the decision round
+                // with the probes' success rate, otherwise a direct skip.
                 resolution_law([succeeded, total - succeeded, 0, 0], total)
             } else if is_async {
                 let counts = classes_at(round)
@@ -820,6 +845,47 @@ fn certificate_evidence(
     }
 }
 
+/// Debug only: per round, the sync leader's class, its block's presence, the
+/// window's block count, and the canary probes.
+fn log_window_classes(window: &Window, params: &ReplayParams, classes: &[RoundClasses]) {
+    let committee_size = params.committee.len() as u64;
+    let mut counts = [0; RESOLUTIONS.len()];
+    let mut sync_classes = String::new();
+    let mut leaders = String::new();
+    let mut sizes = Vec::new();
+    let mut probes = Vec::new();
+    for (round, round_classes) in (window.floor..=window.top).zip(classes) {
+        sync_classes.push(match round_classes.sync_leader {
+            Some(resolution) => {
+                counts[resolution as usize] += 1;
+                ['C', 'S', 'K', 'U'][resolution as usize]
+            }
+            None => '.',
+        });
+        let leader = Authority::new(round % committee_size);
+        leaders.push(match window.leader_index(leader, round) {
+            Some(_) => 'L',
+            None => '-',
+        });
+        sizes.push(window.blocks_at(round).len().to_string());
+        if let Some(success) = round_classes.sync_probe {
+            probes.push(format!("{round}:{}", success as u8));
+        }
+    }
+    tracing::debug!(
+        "replay classes floor {} top {}: commit {} skip {} certified {} undecided {} \
+        | sync {sync_classes} | leader {leaders} | blocks {} | probes {}",
+        window.floor,
+        window.top,
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3],
+        sizes.join(","),
+        probes.join(" "),
+    );
+}
+
 /// Score every candidate period (powers of two up to `max_period`) and pick
 /// the argmin, keeping `current` unless the best improves by more than the
 /// hysteresis. Ties prefer the current period, then the larger candidate.
@@ -836,6 +902,9 @@ pub fn choose_period(
     });
 
     let classes = classify_window(window, params);
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        log_window_classes(window, params, &classes);
+    }
     let mut best: Option<(Scaled, NonZeroU64)> = None;
     let mut current_score: Option<Scaled> = None;
     for candidate in candidates {
@@ -1136,6 +1205,77 @@ mod tests {
         let probed = params_with_canary(&committee, NonZeroU64::new(5));
         let chosen = choose_period(&window, &probed, period(1), period(MAX_PERIOD), 10);
         assert_eq!(chosen, period(MAX_PERIOD), "probes must certify the climb");
+    }
+
+    /// A DAG whose round-robin leaders of `delayed` rounds are never referenced.
+    fn build_toggled_dag(
+        committee: &Arc<Committee>,
+        storage: &mut Storage,
+        depth: RoundNumber,
+        delayed: std::ops::RangeInclusive<RoundNumber>,
+    ) -> Vec<BlockReference> {
+        let n = committee.len() as u64;
+        let mut references = build_dag(committee, storage, None, 0);
+        for round in 1..=depth {
+            let previous = round - 1;
+            let parents = if delayed.contains(&previous) {
+                drop_leader(&references, Authority::new(previous % n))
+            } else {
+                references.clone()
+            };
+            references = build_dag_layer(
+                committee
+                    .authorities()
+                    .map(|authority| (authority, parents.clone()))
+                    .collect(),
+                storage,
+            );
+        }
+        references
+    }
+
+    #[test]
+    fn sync_rounds_score_a_skip_run_from_their_real_classes() {
+        // Toggle pattern executed at the largest period: the leaders of rounds
+        // 9..=24 are delayed, so half the canary probes fail. Extrapolated
+        // independently, the probes hide the run; read from the sync rounds'
+        // real classes, it must leave the largest period.
+        let committee = committee(4);
+        let mut storage = Storage::new_for_test(&committee);
+        let top = build_toggled_dag(&committee, &mut storage, 33, 9..=24);
+        let mut window = window_at(&storage, top[0]);
+        let probed = params_with_canary(&committee, NonZeroU64::new(5));
+        let largest = period(MAX_PERIOD);
+
+        let extrapolated = choose_period(&window, &probed, largest, largest, 10);
+        assert_eq!(extrapolated, largest, "independent probes hide the run");
+
+        window.record_execution(|round| round.is_multiple_of(MAX_PERIOD));
+        let real = choose_period(&window, &probed, largest, largest, 10);
+        assert!(
+            real < largest,
+            "the real skips must leave the largest period"
+        );
+    }
+
+    #[test]
+    fn sync_rounds_ignore_clean_canary_probes() {
+        // Canary pattern executed at the largest period: only every 11th
+        // leader is referenced. Every probe succeeds, but the sync rounds' real
+        // skip runs must leave the largest period.
+        let committee = committee(4);
+        let mut storage = Storage::new_for_test(&committee);
+        let top = build_sampled_canary_dag(&committee, &mut storage, 33, 11);
+        let mut window = window_at(&storage, top[0]);
+        let probed = params_with_canary(&committee, NonZeroU64::new(11));
+        let largest = period(MAX_PERIOD);
+
+        window.record_execution(|round| round.is_multiple_of(MAX_PERIOD));
+        let chosen = choose_period(&window, &probed, largest, largest, 10);
+        assert!(
+            chosen < largest,
+            "the real skips must leave the largest period"
+        );
     }
 
     #[test]

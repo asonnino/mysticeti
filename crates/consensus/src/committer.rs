@@ -470,8 +470,9 @@ impl Committer {
                     current
                 } else {
                     let started = Instant::now();
-                    let window =
+                    let mut window =
                         replay::collect_window(&self.block_reader, &anchor, adaptive.interval);
+                    window.record_execution(|round| mode.is_async_round(round));
                     let params = mode.replay_params.as_ref().expect("adaptive has params");
                     let chosen = replay::choose_period(
                         &window,
