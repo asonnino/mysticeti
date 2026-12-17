@@ -151,8 +151,8 @@ impl Prometheus {
     fn global_configuration() -> String {
         [
             "global:",
-            "  scrape_interval: 5s",
-            "  evaluation_interval: 5s",
+            "  scrape_interval: 2s",
+            "  evaluation_interval: 2s",
             "scrape_configs:",
         ]
         .join("\n")
