@@ -105,3 +105,8 @@ the voting round, reconciled with the certified slow path by a graded indirect r
   plain string or an `aws:`/`custom:` map. Per-provider starting points live in
   `crates/orchestrator/assets/settings-aws-template.yml` and `settings-custom-template.yml`;
   `check-yaml` runs with `--unsafe` so its safe loader doesn't choke on the custom tags.
+- **Campaign data:** `data/` is gitignored. Raw and parsed campaign data live there, and
+  `data/INVENTORY.md` maps every dataset to the commit that produced it and its release status.
+  The orchestrator never downloads node logs: AWS runs keep only measurements, Prometheus
+  dumps and period traces, so dump Prometheus (`data/aws/E4-steelhead-ccs27/dump.py`) before
+  destroying a testbed.

@@ -33,3 +33,9 @@ never fatal. `--workers N` bounds the process pool (default: cores − 2).
 Job names encode the parameters (`good--n10--mm--sh-p4--L1000--s0`), but the
 authoritative parameter record is the matrix itself; analysis iterates the
 matrix and reads each job's directory.
+
+## Baselines (Ditto, Ipotane, Icarus)
+
+`scripts/baselines_parse.py LOGS_DIR OUT_DIR [--jobs N]` parses one AWS run of a
+baseline (its `node-*.log` / `client-*.log`) into per-node latency, a throughput time
+series and the steady-state plateau; see its docstring for the outputs.
