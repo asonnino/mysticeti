@@ -529,7 +529,7 @@ def transition_jobs():
 # E3: timeout-tuned baselines; the weather delays and crash, at longer leader
 # timeouts, for the sync rule and adaptive Steelhead.
 TIMEOUTS_MS = [200, 400, 800]
-TIMEOUT_MODELS = ["targeted", "partial", "full", "crash"]
+TIMEOUT_MODELS = ["targeted", "partial", "full", "crash", "jitter"]
 
 
 def timeout_jobs():
